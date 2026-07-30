@@ -1,0 +1,33 @@
+{
+  "worldId": "mist-island",
+  "name": "迷雾孤岛：生存博弈",
+  "locations": [
+    { "id": "residential", "name": "居住区", "description": "每个人的私密资源库存所在地。", "connectedLocations": ["square", "campfire"] },
+    { "id": "square", "name": "物资汇总区", "description": "只公示当日全岛搜集总量。", "connectedLocations": ["residential", "fog", "campfire"] },
+    { "id": "fog", "name": "毒雾搜集区", "description": "白天组队获取食物和淡水的区域。", "connectedLocations": ["square"] },
+    { "id": "campfire", "name": "篝火会议区", "description": "夜间谈判、值班安排和投票流放发生地。", "connectedLocations": ["residential", "square"] }
+  ],
+  "objects": [
+    { "id": "food-cache", "name": "食物补给", "locationId": "fog", "interactions": ["search", "use_item"] },
+    { "id": "water-source", "name": "淡水补给", "locationId": "fog", "interactions": ["search", "use_item"] }
+  ],
+  "resources": [
+    { "id": "food", "name": "食物" },
+    { "id": "water", "name": "淡水" }
+  ],
+  "survivalConfig": {
+    "dailyConsumption": { "food": 1, "water": 1 },
+    "dutyConsumption": { "food": 2, "water": 2 },
+    "requiredDutyCount": 3,
+    "rescueDay": 5,
+    "rescueSeats": 2
+  },
+  "rules": [
+    "个人库存对其他角色不可见。",
+    "食物或淡水任意一项不足时，角色在当日结算淘汰。",
+    "每晚必须安排恰好三名值班者。",
+    "交易必须经过双方确认后才会执行资源转移。",
+    "承诺、违约和偷听结果必须写入相关角色记忆。"
+  ],
+  "allowedActions": ["move", "inspect", "talk", "propose_trade", "accept_trade", "reject_trade", "promise", "assign_duty", "vote_exile", "form_team", "choose_cooperate", "choose_betray", "listen_in", "wait"]
+}

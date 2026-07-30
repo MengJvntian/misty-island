@@ -1,0 +1,21 @@
+{
+  "id": "replace-with-agent-id",
+  "name": "replace-with-agent-name",
+  "persona": {
+    "background": "",
+    "traits": [],
+    "abilities": []
+  },
+  "initialKnowledge": [],
+  "state": {
+    "locationId": "",
+    "emotion": "neutral",
+    "trust": {},
+    "suspicion": {},
+    "activeTask": ""
+  },
+  "goals": {
+    "longTerm": [],
+    "current": []
+  }
+}

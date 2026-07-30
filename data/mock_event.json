@@ -1,0 +1,10 @@
+{
+  "event_id": "event_001",
+  "event_type": "player_threatened_npc",
+  "actor_id": "player",
+  "target_id": "npc_doctor",
+  "location_id": "residential",
+  "intensity": 0.8,
+  "timestamp": 120,
+  "payload": {}
+}

@@ -1,0 +1,1 @@
+{"npc_id": "npc_mayor", "nearby_entities": ["player"], "available_actions": ["talk", "move", "inspect", "wait"], "reachable_locations": ["square", "campfire"], "interactable_targets": ["player"], "world_facts": {"day": 1, "fog_open": true}}

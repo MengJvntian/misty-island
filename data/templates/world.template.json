@@ -1,0 +1,16 @@
+{
+  "worldId": "replace-with-world-id",
+  "name": "replace-with-world-name",
+  "locations": [],
+  "objects": [],
+  "resources": [],
+  "survivalConfig": {
+    "dailyConsumption": {},
+    "dutyConsumption": {},
+    "requiredDutyCount": 0,
+    "rescueDay": 0,
+    "rescueSeats": 0
+  },
+  "rules": [],
+  "allowedActions": ["move", "inspect", "talk", "propose_trade", "accept_trade", "reject_trade", "promise", "form_team", "choose_cooperate", "choose_betray", "assign_duty", "vote_exile", "listen_in", "wait"]
+}

@@ -1,0 +1,638 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>迷雾孤岛像素地图</title>
+  <style>
+    :root {
+      --ink: #26332c;
+      --muted: #69756f;
+      --paper: #fffdf2;
+      --line: #bfcfc4;
+      --green: #2f7259;
+      --gold: #b77a2a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-width: 320px;
+      color: var(--ink);
+      background:
+        linear-gradient(#dcebea 1px, transparent 1px),
+        linear-gradient(90deg, #dcebea 1px, transparent 1px),
+        #cfe2df;
+      background-size: 24px 24px;
+      font-family: "Microsoft YaHei", system-ui, sans-serif;
+    }
+    main { width: min(1180px, 100%); margin: auto; padding: 22px; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: start;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .eyebrow { margin: 0 0 5px; color: var(--green); font-size: 13px; font-weight: 700; }
+    h1 { margin: 0; font-size: 30px; }
+    .sub { margin: 7px 0 0; color: var(--muted); }
+    .badge {
+      padding: 8px 10px;
+      border: 1px solid #abc9bd;
+      border-radius: 6px;
+      color: #165744;
+      background: #edf8f2;
+      white-space: nowrap;
+      font-size: 13px;
+    }
+    .layout { display: grid; grid-template-columns: 1fr 285px; gap: 14px; }
+    .frame, .panel {
+      border: 1px solid #aebfb4;
+      border-radius: 7px;
+      background: var(--paper);
+      box-shadow: 0 14px 28px #31594c2b;
+    }
+    .frame {
+      padding: 14px;
+      overflow: hidden;
+      background: #f4e7c4;
+      border-color: #9a7652;
+      box-shadow: inset 0 0 0 4px #d7b77f, 0 14px 28px #31594c2b;
+    }
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 3 / 2;
+      overflow: hidden;
+      border: 6px solid #69472f;
+      border-radius: 4px;
+      background: #5ca7bd;
+      box-shadow: inset 0 0 0 2px #291d16, 0 5px 0 #4d321f;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+      cursor: pointer;
+    }
+    .panel { padding: 15px; }
+    h2 { margin: 0 0 10px; font-size: 18px; }
+    h3 { margin: 15px 0 7px; font-size: 14px; }
+    .place-info {
+      min-height: 142px;
+      padding: 11px;
+      border-left: 4px solid var(--gold);
+      background: #fff8df;
+      line-height: 1.6;
+      font-size: 14px;
+    }
+    .place-info strong { display: block; font-size: 17px; }
+    .place-info p { margin: 5px 0; }
+    .legend { display: grid; gap: 8px; }
+    .legend button {
+      width: 100%;
+      min-height: 40px;
+      padding: 7px 9px;
+      border: 1px solid var(--line);
+      border-radius: 5px;
+      color: var(--ink);
+      background: #f6f8f3;
+      cursor: pointer;
+      text-align: left;
+      font: inherit;
+    }
+    .legend button:hover { border-color: #6da78e; background: #eaf5ed; }
+    .dot {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      margin-right: 7px;
+      border: 2px solid #fff;
+      box-shadow: 0 0 0 1px #6d6d5e;
+      vertical-align: -1px;
+    }
+    .help { margin: 13px 0 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+    @media (max-width: 820px) {
+      main { padding: 14px; }
+      header, .layout { display: block; }
+      .badge { display: inline-block; margin-top: 12px; }
+      .panel { margin-top: 13px; }
+      h1 { font-size: 25px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <p class="eyebrow">原创俯视像素风 · 迷雾孤岛</p>
+      <h1>迷雾孤岛像素地图</h1>
+      <p class="sub">点击地图区域或右侧地点，查看区域用途与游戏规则。</p>
+    </div>
+    <span class="badge">适合叠加 NPC 移动与状态</span>
+  </header>
+
+  <section class="layout">
+    <div class="frame">
+      <div class="canvas-wrap">
+        <canvas id="map" width="480" height="320" aria-label="迷雾孤岛像素地图"></canvas>
+      </div>
+    </div>
+
+    <aside class="panel">
+      <h2>地点信息</h2>
+      <div id="place-info" class="place-info"></div>
+      <h3>快速定位</h3>
+      <div id="legend" class="legend"></div>
+      <p class="help">地图使用 16×16 像素瓦片绘制。角色四可以在对应坐标上叠加人物精灵、资源数量和事件动画。</p>
+    </aside>
+  </section>
+</main>
+
+<script>
+const canvas = document.getElementById("map");
+const ctx = canvas.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+
+const TILE = 16;
+const COLS = 30;
+const ROWS = 20;
+
+const zones = {
+  residential: {
+    name: "居住区",
+    color: "#e8dc8b",
+    rect: [3, 3, 9, 6],
+    description: "帐篷、木屋和医疗站集中在这里。",
+    actions: "休息、治疗、私下对话"
+  },
+  square: {
+    name: "补给广场",
+    color: "#d9b66f",
+    rect: [18, 3, 9, 6],
+    description: "公共食物、淡水和交易资源集中地。",
+    actions: "领取补给、调查、交易"
+  },
+  fog: {
+    name: "毒雾区",
+    color: "#9caeb0",
+    rect: [3, 12, 9, 5],
+    description: "浓雾覆盖的高风险探索区域。",
+    actions: "探索、搜寻残骸、发现线索"
+  },
+  campfire: {
+    name: "篝火营地",
+    color: "#e5924c",
+    rect: [18, 12, 9, 5],
+    description: "幸存者公开讨论和集体决策的地点。",
+    actions: "组队、值班、投票、流放"
+  }
+};
+
+const info = document.getElementById("place-info");
+const legend = document.getElementById("legend");
+let selected = "residential";
+let waterFrame = 0;
+let liveCharacters = [];
+
+function hash(x, y) {
+  return Math.abs((x * 73856093) ^ (y * 19349663));
+}
+
+function tile(x, y, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+}
+
+function drawWater() {
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      tile(x, y, (x + y + waterFrame) % 4 === 0 ? "#4d9bb3" : "#58abc0");
+      if ((x * 3 + y * 5 + waterFrame) % 11 === 0) {
+        ctx.fillStyle = "#9bd5dc";
+        ctx.fillRect(x * TILE + 2, y * TILE + 6, 7, 2);
+        ctx.fillRect(x * TILE + 9, y * TILE + 8, 4, 1);
+      }
+    }
+  }
+}
+
+function isLand(x, y) {
+  const nx = (x - 14.5) / 13.5;
+  const ny = (y - 9.5) / 8.8;
+  const wobble = Math.sin(y * 1.7) * 0.04 + Math.cos(x * 1.3) * 0.035;
+  return nx * nx + ny * ny < 1 + wobble;
+}
+
+function drawIsland() {
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      if (!isLand(x, y)) continue;
+      const edge = !isLand(x - 1, y) || !isLand(x + 1, y) || !isLand(x, y - 1) || !isLand(x, y + 1);
+      const nearEdge = !isLand(x - 2, y) || !isLand(x + 2, y) || !isLand(x, y - 2) || !isLand(x, y + 2);
+      tile(x, y, edge ? "#e3cf86" : nearEdge ? "#9fc879" : (hash(x, y) % 5 === 0 ? "#83b95f" : "#8fc568"));
+      if (edge) {
+        ctx.fillStyle = "#f4e8ae";
+        if (!isLand(x, y - 1)) ctx.fillRect(x * TILE + 2, y * TILE, 12, 2);
+        if (!isLand(x - 1, y)) ctx.fillRect(x * TILE, y * TILE + 2, 2, 12);
+        ctx.fillStyle = "#c5ad65";
+        if (!isLand(x, y + 1)) ctx.fillRect(x * TILE + 2, y * TILE + 14, 12, 2);
+        if (!isLand(x + 1, y)) ctx.fillRect(x * TILE + 14, y * TILE + 2, 2, 12);
+      }
+      if (!edge && hash(x, y) % 13 === 0) {
+        ctx.fillStyle = "#659c4b";
+        ctx.fillRect(x * TILE + 5, y * TILE + 8, 2, 5);
+        ctx.fillRect(x * TILE + 8, y * TILE + 7, 2, 6);
+      }
+    }
+  }
+}
+
+function drawZoneGround() {
+  const palettes = {
+    residential: ["#91c76d", "#99cd73"],
+    square: ["#c6a873", "#d0b57e"],
+    fog: ["#829d8e", "#8fa79a"],
+    campfire: ["#9dbc69", "#a8c574"]
+  };
+  for (const [id, zone] of Object.entries(zones)) {
+    const [zx, zy, zw, zh] = zone.rect;
+    const colors = palettes[id];
+    for (let y = zy; y < zy + zh; y++) {
+      for (let x = zx; x < zx + zw; x++) {
+        if (!isLand(x, y)) continue;
+        tile(x, y, colors[hash(x, y) % 2]);
+        ctx.fillStyle = id === "square" ? "#b38d5d" : "#6f9c58";
+        if (hash(x, y) % 7 === 0) ctx.fillRect(x * TILE + 3, y * TILE + 10, 2, 2);
+      }
+    }
+  }
+}
+
+function roadTile(x, y) {
+  ctx.fillStyle = "#b98c55";
+  ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+  ctx.fillStyle = "#d4ac6c";
+  ctx.fillRect(x * TILE + 2, y * TILE + 2, 12, 12);
+  if (hash(x, y) % 3 === 0) {
+    ctx.fillStyle = "#997044";
+    ctx.fillRect(x * TILE + 4, y * TILE + 6, 2, 2);
+  }
+}
+
+function drawRoads() {
+  for (let x = 8; x <= 22; x++) roadTile(x, 10);
+  for (let y = 6; y <= 14; y++) {
+    roadTile(14, y);
+    roadTile(15, y);
+  }
+  for (let x = 8; x <= 14; x++) roadTile(x, 7);
+  for (let x = 15; x <= 22; x++) roadTile(x, 7);
+  for (let x = 8; x <= 14; x++) roadTile(x, 14);
+  for (let x = 15; x <= 22; x++) roadTile(x, 14);
+}
+
+function tree(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#5b3b2d";
+  ctx.fillRect(px + 7, py + 9, 3, 7);
+  ctx.fillStyle = "#245f3b";
+  ctx.fillRect(px + 1, py + 5, 15, 8);
+  ctx.fillStyle = "#347b48";
+  ctx.fillRect(px + 3, py + 1, 11, 9);
+  ctx.fillStyle = "#55a45d";
+  ctx.fillRect(px + 5, py + 2, 6, 3);
+  ctx.fillStyle = "#1e5134";
+  ctx.fillRect(px + 2, py + 11, 12, 2);
+}
+
+function drawForest() {
+  for (let y = 1; y < ROWS - 1; y++) {
+    for (let x = 1; x < COLS - 1; x++) {
+      if (!isLand(x, y)) continue;
+      if (x > 2 && x < 27 && y > 2 && y < 17) continue;
+      if (hash(x, y) % 3 !== 0) tree(x, y);
+    }
+  }
+  for (const [x, y] of [[2,5],[2,7],[12,2],[16,2],[27,6],[27,9],[2,10],[12,17],[16,17],[27,12],[27,15]]) {
+    tree(x, y);
+  }
+}
+
+function flower(x, y, color) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#4c913f";
+  ctx.fillRect(px + 7, py + 8, 2, 6);
+  ctx.fillStyle = color;
+  ctx.fillRect(px + 4, py + 5, 4, 4);
+  ctx.fillRect(px + 9, py + 5, 4, 4);
+  ctx.fillStyle = "#f4d65d";
+  ctx.fillRect(px + 7, py + 6, 3, 3);
+}
+
+function rock(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#68786f";
+  ctx.fillRect(px + 3, py + 8, 11, 6);
+  ctx.fillStyle = "#93a39b";
+  ctx.fillRect(px + 5, py + 5, 7, 6);
+  ctx.fillStyle = "#c3cec7";
+  ctx.fillRect(px + 6, py + 6, 3, 2);
+}
+
+function fenceSegment(x, y, vertical = false) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#725039";
+  if (vertical) {
+    ctx.fillRect(px + 5, py, 3, 16);
+    ctx.fillRect(px + 11, py, 3, 16);
+    ctx.fillStyle = "#b5824c";
+    ctx.fillRect(px + 4, py + 4, 11, 3);
+  } else {
+    ctx.fillRect(px, py + 5, 16, 3);
+    ctx.fillRect(px, py + 11, 16, 3);
+    ctx.fillStyle = "#b5824c";
+    ctx.fillRect(px + 4, py + 4, 3, 11);
+  }
+}
+
+function drawDecorations() {
+  for (const [x, y, color] of [[5,3,"#ef8ba0"],[7,3,"#f2c75c"],[11,8,"#86bff0"],[17,4,"#ef8ba0"],[26,8,"#f2c75c"],[17,16,"#86bff0"],[26,16,"#ef8ba0"]]) {
+    flower(x, y, color);
+  }
+  for (const [x, y] of [[13,3],[16,5],[2,9],[12,16],[17,9],[26,10]]) rock(x, y);
+  for (let x = 3; x <= 10; x++) {
+    if (x !== 7) fenceSegment(x, 9);
+  }
+  for (let y = 3; y <= 8; y++) {
+    if (y !== 6) fenceSegment(12, y, true);
+  }
+}
+
+function house(x, y, body, roof) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#604536";
+  ctx.fillRect(px + 4, py + 29, 42, 5);
+  ctx.fillStyle = roof;
+  ctx.fillRect(px, py, 48, 8);
+  ctx.fillRect(px + 5, py - 5, 38, 5);
+  ctx.fillStyle = body;
+  ctx.fillRect(px + 4, py + 8, 40, 25);
+  ctx.fillStyle = "#5b3828";
+  ctx.fillRect(px + 20, py + 18, 9, 15);
+  ctx.fillStyle = "#a9daf0";
+  ctx.fillRect(px + 8, py + 15, 8, 7);
+  ctx.fillRect(px + 33, py + 15, 7, 7);
+}
+
+function tent(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#31583c55";
+  ctx.fillRect(px + 2, py + 15, 24, 4);
+  ctx.fillStyle = "#b86442";
+  ctx.beginPath();
+  ctx.moveTo(px, py + 16);
+  ctx.lineTo(px + 12, py);
+  ctx.lineTo(px + 24, py + 16);
+  ctx.fill();
+  ctx.fillStyle = "#e6bb72";
+  ctx.beginPath();
+  ctx.moveTo(px + 8, py + 16);
+  ctx.lineTo(px + 12, py + 5);
+  ctx.lineTo(px + 16, py + 16);
+  ctx.fill();
+}
+
+function crate(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#8b5b34";
+  ctx.fillRect(px + 2, py + 3, 13, 12);
+  ctx.strokeStyle = "#d1a15c";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(px + 3, py + 4, 11, 10);
+  ctx.beginPath();
+  ctx.moveTo(px + 4, py + 5);
+  ctx.lineTo(px + 13, py + 13);
+  ctx.stroke();
+}
+
+function barrel(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#4c88a5";
+  ctx.fillRect(px + 4, py + 2, 9, 13);
+  ctx.fillStyle = "#84c3d2";
+  ctx.fillRect(px + 5, py + 4, 7, 3);
+  ctx.fillStyle = "#3a5360";
+  ctx.fillRect(px + 3, py + 4, 11, 2);
+  ctx.fillRect(px + 3, py + 11, 11, 2);
+}
+
+function campfire(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#74503c";
+  ctx.fillRect(px + 2, py + 11, 13, 3);
+  ctx.fillStyle = "#e6562f";
+  ctx.fillRect(px + 5, py + 5, 8, 8);
+  ctx.fillStyle = "#ffc64f";
+  ctx.fillRect(px + 7, py + 2, 4, 9);
+  ctx.fillStyle = "#fff29a";
+  ctx.fillRect(px + 8, py + 4, 2, 4);
+}
+
+function fogPatch(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#aebdc0";
+  ctx.fillRect(px, py + 4, 16, 9);
+  ctx.fillStyle = "#d5dfe0";
+  ctx.fillRect(px + 2, py + 2, 8, 7);
+  ctx.fillRect(px + 7, py, 8, 8);
+}
+
+function sign(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#684630";
+  ctx.fillRect(px + 7, py + 7, 3, 9);
+  ctx.fillStyle = "#b8834b";
+  ctx.fillRect(px + 2, py + 2, 13, 8);
+}
+
+function dock(x, y) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#6e4b35";
+  ctx.fillRect(px, py + 3, 64, 13);
+  ctx.fillStyle = "#b57c47";
+  for (let i = 0; i < 4; i++) {
+    ctx.fillRect(px + i * 16 + 1, py + 4, 14, 9);
+  }
+  ctx.fillStyle = "#4d3729";
+  ctx.fillRect(px + 5, py, 3, 16);
+  ctx.fillRect(px + 54, py, 3, 16);
+}
+
+function character(x, y, shirt, hair) {
+  const px = x * TILE;
+  const py = y * TILE;
+  ctx.fillStyle = "#26382e55";
+  ctx.fillRect(px + 3, py + 13, 10, 3);
+  ctx.fillStyle = shirt;
+  ctx.fillRect(px + 4, py + 8, 8, 7);
+  ctx.fillStyle = "#e6b583";
+  ctx.fillRect(px + 5, py + 3, 7, 6);
+  ctx.fillStyle = hair;
+  ctx.fillRect(px + 4, py + 1, 9, 4);
+  ctx.fillRect(px + 4, py + 4, 2, 3);
+  ctx.fillStyle = "#28333b";
+  ctx.fillRect(px + 7, py + 5, 1, 1);
+  ctx.fillRect(px + 10, py + 5, 1, 1);
+}
+
+function drawObjects() {
+  house(4, 4, "#e8c987", "#8d4d3f");
+  tent(8, 5);
+  tent(9, 7);
+  ctx.fillStyle = "#f4f0d0";
+  ctx.fillRect(11 * TILE, 4 * TILE, 21, 21);
+  ctx.fillStyle = "#d04c4c";
+  ctx.fillRect(11 * TILE + 8, 4 * TILE + 3, 5, 15);
+  ctx.fillRect(11 * TILE + 3, 4 * TILE + 8, 15, 5);
+
+  for (const [x, y] of [[20,4],[21,4],[23,5],[24,5],[20,7]]) crate(x, y);
+  for (const [x, y] of [[25,4],[25,6],[22,7]]) barrel(x, y);
+  sign(18, 6);
+
+  for (const [x, y] of [[3,12],[4,13],[6,12],[8,13],[10,12],[5,15],[9,15]]) fogPatch(x, y);
+  ctx.fillStyle = "#6f665c";
+  ctx.fillRect(6 * TILE, 15 * TILE, 48, 4);
+  ctx.fillRect(7 * TILE, 14 * TILE, 4, 30);
+
+  campfire(22, 14);
+  sign(25, 13);
+  ctx.fillStyle = "#7c573b";
+  ctx.fillRect(19 * TILE, 15 * TILE, 32, 4);
+  ctx.fillRect(24 * TILE, 15 * TILE, 32, 4);
+
+  dock(26, 10);
+  character(7, 8, "#4d83b8", "#513b2d");
+  character(11, 6, "#e5e9e0", "#3f3531");
+  character(23, 8, "#9a5eab", "#6c462b");
+  character(24, 14, "#c66b48", "#2d332f");
+}
+
+function drawLabels() {
+  ctx.font = "bold 8px Microsoft YaHei";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const [id, zone] of Object.entries(zones)) {
+    const [x, y, w, h] = zone.rect;
+    const cx = (x + w / 2) * TILE;
+    const cy = (y + h - 0.4) * TILE;
+    ctx.fillStyle = "#fffbe8";
+    ctx.fillRect(cx - 28, cy - 6, 56, 12);
+    ctx.fillStyle = selected === id ? "#9d3f31" : "#29463a";
+    ctx.fillText(zone.name, cx, cy);
+  }
+}
+
+function drawSelection() {
+  const [x, y, w, h] = zones[selected].rect;
+  ctx.strokeStyle = "#fff6a8";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(x * TILE + 1, y * TILE + 1, w * TILE - 2, h * TILE - 2);
+  ctx.strokeStyle = "#7b4d2c";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x * TILE + 4, y * TILE + 4, w * TILE - 8, h * TILE - 8);
+}
+
+function drawLiveCharacters() {
+  const colors = ["#3b78c0", "#a55bb4", "#c85a43", "#d39b36", "#4a9a67", "#7d65c8"];
+  ctx.font = "bold 7px Arial";
+  liveCharacters.forEach((character, index) => {
+    const location = character.position?.location_id || "residential";
+    const zone = zones[location] || zones.residential;
+    const [x, y, w] = zone.rect;
+    const px = (x + 1 + (index % Math.max(1, w - 2)) * 1.3) * TILE;
+    const py = (y + 1.3 + (index % 3) * 1.3) * TILE;
+    ctx.fillStyle = character.alive === false ? "#777" : colors[index % colors.length];
+    ctx.beginPath();
+    ctx.arc(px, py, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(String(index + 1), px, py);
+  });
+}
+
+function draw() {
+  drawWater();
+  drawIsland();
+  drawZoneGround();
+  drawRoads();
+  drawDecorations();
+  drawForest();
+  drawObjects();
+  drawLiveCharacters();
+  drawLabels();
+  drawSelection();
+}
+
+function selectZone(id) {
+  selected = id;
+  const zone = zones[id];
+  info.innerHTML = `<strong>${zone.name}</strong><p>${zone.description}</p><p><b>可执行：</b>${zone.actions}</p>`;
+  draw();
+}
+
+function buildLegend() {
+  legend.innerHTML = Object.entries(zones).map(([id, zone]) =>
+    `<button data-zone="${id}"><span class="dot" style="background:${zone.color}"></span>${zone.name}</button>`
+  ).join("");
+  legend.querySelectorAll("button").forEach(button => {
+    button.addEventListener("click", () => selectZone(button.dataset.zone));
+  });
+}
+
+canvas.addEventListener("click", event => {
+  const box = canvas.getBoundingClientRect();
+  const x = (event.clientX - box.left) * canvas.width / box.width / TILE;
+  const y = (event.clientY - box.top) * canvas.height / box.height / TILE;
+  for (const [id, zone] of Object.entries(zones)) {
+    const [zx, zy, zw, zh] = zone.rect;
+    if (x >= zx && x <= zx + zw && y >= zy && y <= zy + zh) {
+      selectZone(id);
+      break;
+    }
+  }
+});
+
+window.addEventListener("message", event => {
+  if (!event.data || event.data.type !== "role4-state") return;
+  liveCharacters = Array.isArray(event.data.characters) ? event.data.characters : [];
+  draw();
+});
+
+buildLegend();
+selectZone("residential");
+setInterval(() => {
+  waterFrame = (waterFrame + 1) % 4;
+  draw();
+}, 650);
+</script>
+</body>
+</html>

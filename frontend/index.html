@@ -1,0 +1,2634 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>迷雾孤岛 · 生存博弈</title>
+  <style>
+    :root { font-family: "Microsoft YaHei", system-ui, sans-serif; color: #20342b; background: #edf3ed; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { max-width: 1400px; margin: 0 auto; padding: 12px 20px; }
+
+    /* ── 进度条 ── */
+    .round-bar { display: flex; gap: 0; margin-bottom: 14px; border-radius: 10px; overflow: hidden; border: 2px solid #a9c8b8; background: #fff; }
+    .round-step { flex: 1; text-align: center; padding: 12px 6px; font-size: 14px; font-weight: 700; color: #687870; background: #eef5f0; cursor: default; transition: .2s; position: relative; }
+    .round-step + .round-step { border-left: 2px solid #a9c8b8; }
+    .round-step.active { background: #174a35; color: #fff; }
+    .round-step.done { background: #69a785; color: #fff; }
+    .round-step .round-num { display: block; font-size: 11px; font-weight: 400; opacity: .8; }
+    .round-info { text-align: center; color: #174a35; font-weight: 700; font-size: 14px; margin-bottom: 8px; min-height: 20px; }
+
+    /* ── 布局 ── */
+    .layout { display: grid; grid-template-columns: minmax(480px, 2fr) minmax(320px, 1fr); gap: 14px; }
+    .panel { background: #fff; border: 1px solid #cbd9d0; border-radius: 12px; padding: 14px; }
+    .map-wrap { overflow: hidden; border-radius: 9px; background: #cfe2df; }
+    iframe { display: block; width: 100%; min-height: 480px; border: 0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+    .card { border: 2px solid #d6e2da; border-radius: 9px; padding: 10px; background: #fbfdfb; cursor: pointer; transition: .15s; }
+    .card:hover { border-color: #69a785; background: #edf7f1; }
+    .card.selected { border-color: #174a35; background: #d5efe2; }
+    .card .muted { font-size: 12px; color: #687870; }
+    button, select, input { font: inherit; border: 1px solid #a9c8b8; border-radius: 7px; padding: 8px 11px; }
+    button { background: #e5f5ed; color: #174a35; cursor: pointer; font-weight: 600; transition: .15s; }
+    button:hover:not(:disabled) { background: #cdebdc; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.primary { background: #174a35; color: #fff; border-color: #174a35; }
+    button.danger { background: #fff0ef; color: #9c322b; border-color: #d76b61; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+    .connection-status { position: sticky; top: 8px; z-index: 90; display: flex; align-items: center; gap: 8px; margin: 0 0 10px auto; width: fit-content; max-width: 100%; padding: 7px 10px; border: 1px solid #a9c8b8; border-radius: 7px; background: #fff; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+    .connection-status[data-status="online"] { color: #174a35; border-color: #83b398; }
+    .connection-status[data-status="connecting"] { color: #76580d; border-color: #d5bd72; }
+    .connection-status[data-status="offline"], .connection-status[data-status="degraded"] { color: #9c322b; border-color: #d76b61; }
+    .connection-status button { padding: 4px 8px; font-size: 12px; }
+
+    /* ── 聊天 ── */
+    .chat-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 100; justify-content: center; align-items: center; }
+    .chat-overlay.open { display: flex; }
+    .chat-window { width: min(420px, 95vw); max-height: 75vh; background: #ededed; border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+    .chat-header { padding: 12px; background: #174a35; color: #fff; display: flex; justify-content: space-between; align-items: center; font-weight: 700; }
+    .chat-header button { background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.3); padding: 4px 10px; border-radius: 5px; }
+    .chat-messages { flex: 1 1 auto; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; min-height: 120px; }
+    .chat-msg { max-width: 75%; padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.6; word-break: break-word; }
+    .chat-msg.me { align-self: flex-end; background: #95ec69; border-radius: 10px 10px 2px 10px; }
+    .chat-msg.npc { align-self: flex-start; background: #fff; border-radius: 10px 10px 10px 2px; }
+    .inner-thought { display:block; margin-top:4px; padding:4px 8px; background:#fff5d6; border-left:3px solid #d9a441; color:#7a5a1c; font-style:italic; font-size:12px; border-radius:0 6px 6px 0; }
+    .inner-thought::before { content:"🧠 内心（仅你可见）："; font-style:normal; color:#a07222; font-weight:700; margin-right:4px; }
+    .chat-msg .sender { font-size: 11px; color: #687870; display: block; margin-bottom: 3px; }
+    .chat-msg.system { align-self: center; background: #e0e0e0; color: #555; font-size: 12px; max-width: 85%; text-align: center; }
+    .chat-input { display: flex; gap: 6px; padding: 10px; background: #f6f6f6; border-top: 1px solid #ddd; flex-shrink: 0; }
+    .chat-input input { flex: 1; border: 1px solid #ccc; border-radius: 20px; padding: 8px 14px; outline: none; }
+    .chat-input button { border-radius: 20px; padding: 8px 16px; background: #174a35; color: #fff; border: none; }
+    .chat-input button:disabled { background: #999; }
+
+    /* ── NPC对话查看器 ── */
+    .npc-dialogue-panel { margin-top: 10px; border: 2px dashed #a9c8b8; border-radius: 10px; padding: 12px; background: #f9fcf9; max-height: 280px; overflow-y: auto; }
+    .npc-dialogue-panel .msg { margin: 6px 0; padding: 8px 12px; border-radius: 8px; background: #fff; font-size: 13px; }
+    .npc-dialogue-panel .msg .who { font-weight: 700; color: #174a35; }
+
+    /* ── 聊天记录弹窗 ── */
+    .history-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 110; justify-content: center; align-items: center; }
+    .history-overlay.open { display: flex; }
+    .history-window { width: min(720px, 96vw); max-height: 88vh; background: #fff; border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 12px 40px rgba(0,0,0,.35); }
+    .history-header { padding: 12px 16px; background: #174a35; color: #fff; display: flex; justify-content: space-between; align-items: center; font-weight: 700; }
+    .history-header button { background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.35); padding: 4px 10px; border-radius: 5px; }
+    .history-filter { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; background: #f2f7f4; border-bottom: 1px solid #dbe5df; align-items: center; font-size: 13px; }
+    .history-filter select, .history-filter button { padding: 5px 10px; font-size: 12px; }
+    .history-list { flex: 1; overflow-y: auto; padding: 12px 16px; background: #fafafa; }
+    .history-entry { margin-bottom: 14px; padding: 10px 12px; border-radius: 10px; background: #fff; border-left: 4px solid #a9c8b8; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+    .history-entry.player_npc { border-left-color: #95ec69; }
+    .history-entry.npc_npc { border-left-color: #f0c674; background: #fffdf5; }
+    .history-entry .meta { font-size: 11px; color: #687870; margin-bottom: 6px; }
+    .history-entry .line { font-size: 13px; line-height: 1.55; margin: 3px 0; }
+    .history-entry .line .who { font-weight: 700; color: #174a35; margin-right: 6px; }
+    .history-empty { text-align: center; color: #888; padding: 40px 0; font-size: 13px; }
+
+    /* ── 开始菜单 ── */
+    .menu-overlay { display: none; position: fixed; inset: 0; background: linear-gradient(135deg,#1a2e24 0%, #0b1611 100%); z-index: 200; overflow-y: auto; padding: 24px; color: #dce8e0; }
+    .menu-overlay.open { display: block; }
+    .menu-container { max-width: 900px; margin: 0 auto; }
+    .menu-title { text-align: center; font-size: 34px; font-weight: 800; letter-spacing: 4px; color: #e8f5ee; margin: 10px 0 4px; text-shadow: 0 2px 20px rgba(151,236,105,.3); }
+    .menu-subtitle { text-align: center; color: #8fb8a3; font-size: 13px; margin-bottom: 24px; letter-spacing: 2px; }
+    .menu-section { background: rgba(255,255,255,.04); border: 1px solid rgba(151,236,105,.15); border-radius: 12px; padding: 18px 22px; margin-bottom: 16px; }
+    .menu-section h3 { color: #95ec69; font-size: 16px; margin-bottom: 10px; letter-spacing: 1px; border-bottom: 1px solid rgba(151,236,105,.2); padding-bottom: 6px; }
+    .menu-section p, .menu-section li { color: #cfe0d5; line-height: 1.75; font-size: 13.5px; }
+    .menu-section ul { margin-left: 20px; }
+    .menu-locations { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 8px; }
+    .menu-location { background: rgba(0,0,0,.25); border-left: 3px solid #95ec69; padding: 10px 12px; border-radius: 6px; }
+    .menu-location strong { color: #f0c674; }
+    .menu-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+    .menu-table th, .menu-table td { padding: 7px 10px; text-align: center; border: 1px solid rgba(151,236,105,.2); }
+    .menu-table th { background: rgba(151,236,105,.12); color: #f0c674; }
+    .menu-table td.hi { color: #95ec69; font-weight: 700; }
+    .menu-table td.lo { color: #d76b61; font-weight: 700; }
+    .menu-example { background: rgba(0,0,0,.3); border-left: 3px solid #f0c674; padding: 10px 14px; margin-top: 10px; border-radius: 6px; font-size: 12.5px; color: #cfe0d5; }
+    .menu-example b { color: #f0c674; }
+    .menu-npcs { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-top: 8px; }
+    .menu-npc { background: rgba(0,0,0,.25); border: 1px solid rgba(240,198,116,.25); padding: 10px 12px; border-radius: 8px; }
+    .menu-npc .n { color: #f0c674; font-weight: 700; font-size: 14px; }
+    .menu-npc .a { color: #8fb8a3; font-size: 11px; margin-left: 6px; }
+    .menu-npc .r { color: #cfe0d5; font-size: 12px; margin-top: 3px; }
+    .menu-buttons { display: flex; gap: 12px; justify-content: center; margin: 24px 0 12px; }
+    .menu-buttons button { padding: 12px 28px; font-size: 15px; border-radius: 8px; font-weight: 700; }
+    .menu-buttons button.primary { background: #95ec69; color: #0b1611; border: none; box-shadow: 0 4px 20px rgba(151,236,105,.4); }
+    .menu-buttons button.primary:hover { background: #a8f085; }
+    .menu-buttons button.ghost { background: transparent; color: #8fb8a3; border: 1px solid #8fb8a3; }
+    .menu-hint { text-align: center; color: #687870; font-size: 12px; margin-top: 10px; }
+
+    /* ── 预设问题（第1天引导） ── */
+    .preset-questions { padding: 8px 10px; background: #f0f7f2; border-top: 1px solid #d5e5da; border-bottom: 1px solid #d5e5da; max-height: 30vh; overflow-y: auto; flex-shrink: 0; }
+    .preset-questions .preset-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: #687870; margin-bottom: 6px; }
+    .preset-questions .preset-header button { background: transparent; border: none; padding: 0; color: #687870; font-size: 11px; cursor: pointer; text-decoration: underline; }
+    .preset-questions .preset-group { font-size: 10px; color: #8fb8a3; margin: 4px 0 3px; letter-spacing: 1px; }
+    .preset-questions .preset-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .preset-chips button { background: #fff; color: #174a35; border: 1px solid #a9c8b8; padding: 4px 9px; font-size: 12px; border-radius: 14px; cursor: pointer; }
+    .preset-chips button:hover { background: #e5f5ed; }
+
+    /* ── 响应式 ── */
+    @media(max-width: 900px) { body { padding: 8px; } .layout { grid-template-columns: 1fr; } iframe { min-height: 380px; } }
+  </style>
+</head>
+<body>
+  <div class="connection-status" id="connection-status" data-status="connecting" role="status" aria-live="polite">
+    <span id="connection-status-text">正在连接游戏服务……</span>
+    <button type="button" id="connection-retry" onclick="retryConnection()">重试连接</button>
+  </div>
+
+  <!-- 开始菜单：首次进入自动弹出，可跳过 -->
+  <div class="menu-overlay" id="menu-overlay">
+    <div class="menu-container">
+      <div class="menu-title">迷 雾 孤 岛</div>
+      <div class="menu-subtitle">MIST ISLAND · 生存博弈</div>
+
+      <div class="menu-section">
+        <h3>◆ 世界观</h3>
+        <p>一场生化灾难过后，你和 8 名陌生人被困在这座被<b style="color:#a8c9b8;">有毒浓雾</b>笼罩的荒岛上。走出安全区就会中毒。</p>
+        <p>唯一的希望是<b style="color:#f0c674;">第 5 天清晨的救援船</b>——但船上<b style="color:#d76b61;">只有 2 个名额</b>。你必须活下来，并且成为那两个被选中的人。</p>
+      </div>
+
+      <div class="menu-section">
+        <h3>◆ 岛上的 4 个地点</h3>
+        <div class="menu-locations">
+          <div class="menu-location"><strong>居住区</strong><br><span style="font-size:12px;color:#8fb8a3;">安全的休息区，白天大家默认在此</span></div>
+          <div class="menu-location"><strong>补给广场</strong><br><span style="font-size:12px;color:#8fb8a3;">公开集会、闲聊、组队谈判</span></div>
+          <div class="menu-location"><strong>毒雾搜集区</strong><br><span style="font-size:12px;color:#8fb8a3;">白天可搜集资源，夜晚有怪物出没</span></div>
+          <div class="menu-location"><strong>篝火营地</strong><br><span style="font-size:12px;color:#8fb8a3;">夜间聚会，投票淘汰 & 指派值班</span></div>
+        </div>
+      </div>
+
+      <div class="menu-section">
+        <h3>◆ 生存规则</h3>
+        <ul>
+          <li>每人每天必须消耗 <b style="color:#95ec69;">1 食物 + 1 水</b>，任一不足则当天淘汰</li>
+          <li>每晚需要 <b>3 人</b>值班看守，值班者次日消耗翻倍（2 食 2 水）</li>
+          <li>每晚篝火会投票<b style="color:#d76b61;">流放一人</b>，超过半数即出局</li>
+          <li>被淘汰只有两种方式：<b>资源不足</b> 或 <b>被投票流放</b>（组队搜集绝对安全）</li>
+        </ul>
+      </div>
+
+      <div class="menu-section">
+        <h3>◆ 每天 4 个回合（必须按顺序）</h3>
+        <p><b style="color:#95ec69;">① 玩家 ↔ NPC 交谈</b> → <b style="color:#95ec69;">② NPC ↔ NPC 交谈</b> → <b style="color:#95ec69;">③ 组队搜集物资</b> → <b style="color:#95ec69;">④ 篝火投票</b></p>
+        <p style="color:#8fb8a3;font-size:12px;">进度条会实时显示当前回合。前一回合完成前不能进入下一回合。</p>
+      </div>
+
+      <div class="menu-section">
+        <h3>◆ 组队搜集：合作 vs 背叛（博弈核心）</h3>
+        <p>你可以与 1 人或 2 人组队去毒雾区。每人对每个队友独立选择"合作 / 背叛"，但<b style="color:#d76b61;">最多只能背叛 1 个人</b>。</p>
+
+        <p style="margin-top:10px;color:#f0c674;">▸ 双人组队（每 1 点资源独立随机是食物或水）：</p>
+        <table class="menu-table">
+          <thead><tr><th>局面</th><th>你</th><th>对方</th></tr></thead>
+          <tbody>
+            <tr><td>双方都合作</td><td class="hi">+2</td><td class="hi">+2</td></tr>
+            <tr><td>你背叛，对方合作</td><td class="hi">+4</td><td class="lo">0</td></tr>
+            <tr><td>双方都背叛</td><td>+1</td><td>+1</td></tr>
+          </tbody>
+        </table>
+
+        <p style="margin-top:12px;color:#f0c674;">▸ 三人组队（关键：<b style="color:#d76b61;">背叛必须两人合谋才有效</b>）：</p>
+        <table class="menu-table">
+          <thead><tr><th>你的处境</th><th>结果</th></tr></thead>
+          <tbody>
+            <tr><td>纯合作，且没被合谋背刺</td><td class="hi">+2 点</td></tr>
+            <tr><td>与另 1 人合谋成功背刺 X</td><td class="hi">+2（1 产出 + 从 X 库存抢 1）</td></tr>
+            <tr><td>你背叛某人但没人配合</td><td class="lo">0（背叛失败自食其果）</td></tr>
+            <tr><td>你被另外两人合谋背刺</td><td class="lo">0，且被抢走 2 点</td></tr>
+          </tbody>
+        </table>
+
+        <div class="menu-example">
+          <b>例 ①</b>：B 和 C 都选"合作对方 + 背叛 A"，A 选纯合作 → A 得 0 且掉 2 点，B、C 各得 2 点（含从 A 抢走的 1 点）
+        </div>
+        <div class="menu-example">
+          <b>例 ②</b>：只有 A 想背叛 B，C 是老好人 → A 独狼失败得 0，B 和 C 各拿满 2 点
+        </div>
+        <div class="menu-example">
+          <b>例 ③</b>：A、B 互相背叛，C 老好人 → A、B 都失败得 0，C 依然拿 2 点
+        </div>
+      </div>
+
+      <div class="menu-section">
+        <h3>◆ 岛上的其他 8 名幸存者</h3>
+        <p style="font-size:12px;color:#8fb8a3;">你只知道他们的姓名和表面身份。真实的性格、动机、盘算——需要你通过对话去挖掘。</p>
+          <div class="menu-npcs" id="menu-npcs"></div>
+      </div>
+
+      <div class="menu-buttons">
+        <button class="primary" onclick="startGame(false)" id="menu-start-btn">▶ 开始新游戏</button>
+        <button class="primary" onclick="continueGame()" id="menu-continue-btn">继续游戏</button>
+        <button class="ghost" onclick="loadSaveFromMenu()" id="menu-load-btn">📂 读取存档</button>
+        <button class="ghost" onclick="startGame(true)" id="menu-skip-btn">跳过教程直接开玩</button>
+        <button class="ghost" onclick="openDevMode()" id="menu-dev-btn" style="border-color:#f0c674;color:#f0c674">🛠 开发者模式</button>
+      </div>
+      <div class="menu-hint" id="menu-hint">💡 第 1 天与 NPC 聊天时会有预设问题引导你了解世界观和其他人。<br>随时可点顶部 📖 图标返回本菜单。</div>
+    </div>
+  </div>
+
+  <!-- 进度条 -->
+  <div class="round-bar" id="round-bar">
+    <div class="round-step active" data-round="1"><span class="round-num">回合 1</span>玩家-NPC交谈</div>
+    <div class="round-step" data-round="2"><span class="round-num">回合 2</span>NPC间交谈</div>
+    <div class="round-step" data-round="3"><span class="round-num">回合 3</span>组队搜集物资</div>
+    <div class="round-step" data-round="4"><span class="round-num">回合 4</span>篝火投票</div>
+    <div style="margin-left:auto;display:flex;gap:6px;align-items:center;padding:0 8px;">
+      <button onclick="quickSave()" id="quick-save-btn" title="保存当前进度（不退出）" style="padding:5px 10px;font-size:12px;background:#e5f5ed;color:#174a35;border:1px solid #a9c8b8;border-radius:5px;cursor:pointer;">💾 保存</button>
+      <button onclick="saveAndExit()" id="save-exit-btn" title="保存并返回主菜单" style="padding:5px 10px;background:#f0c674;color:#3a2b0f;border:none;border-radius:5px;cursor:pointer;font-weight:700;">保存并退出</button>
+      <button onclick="openMenu()" title="返回主菜单" style="padding:5px 10px;font-size:12px;background:#174a35;color:#fff;border:none;border-radius:5px;cursor:pointer;">📖 菜单</button>
+    </div>
+  </div>
+  <div class="round-info" id="round-info">当前：玩家-NPC交谈回合 — 点击下方任一NPC卡，打开对话窗口与之交谈。</div>
+
+  <!-- 主布局 -->
+  <section class="layout">
+    <div>
+      <div class="panel">
+        <h2 style="margin-bottom: 8px;">岛屿地图</h2>
+        <div class="map-wrap"><iframe id="map-frame" src="demos/mist-island-pixel-map.html" title="迷雾孤岛地图"></iframe></div>
+      </div>
+      <div class="panel" style="margin-top: 12px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+          <h2>公开事件</h2>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap:wrap">
+            <span id="player-status" style="padding:4px 10px;background:#2a2119;color:#f5efe4;border-radius:14px;font-size:12px;display:none"></span>
+            <button onclick="openHistory()" style="padding: 5px 10px; font-size: 12px;">📜 聊天记录</button>
+            <span class="muted">第 <strong id="day-label">1</strong> 天 · 存活 <strong id="alive-label">9</strong> 人</span>
+          </div>
+        </div>
+        <div id="events" style="max-height: 200px; overflow-y: auto; font-size: 13px;"><p class="muted">等待事件……</p></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="panel">
+        <h2 style="margin-bottom: 8px;">幸存者</h2>
+        <div id="characters" class="grid"></div>
+        <div id="character-detail" class="muted" style="margin-top: 10px; padding: 10px; background: #f9fcf9; border-radius: 7px;">点击角色卡查看状态</div>
+      </div>
+
+      <!-- 回合控制面板 -->
+      <div class="panel" style="margin-top: 12px;" id="round-controls">
+        <h2 style="margin-bottom: 8px;">回合行动</h2>
+        <div id="round-actions"></div>
+        <div class="controls" style="margin-top: 10px;">
+          <button class="primary" id="next-round" disabled>完成当前回合，进入下一回合 →</button>
+          <button class="danger" id="force-skip-round" style="margin-left:8px;">⏭ 强制跳过本回合</button>
+        </div>
+      </div>
+
+      <!-- NPC 间对话查看器 -->
+      <div class="npc-dialogue-panel" id="npc-dialogue-viewer" style="display:none; margin-top: 12px;">
+        <h3 style="margin: 0 0 8px; font-size: 15px;">NPC 对话监听</h3>
+        <div id="npc-dialogue-content"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 聊天浮窗 -->
+  <div class="chat-overlay" id="chat-overlay">
+    <div class="chat-window">
+      <div class="chat-header">
+        <span id="chat-title">与 NPC 交谈</span>
+        <button onclick="closeChat()">✕ 关闭</button>
+      </div>
+      <div class="chat-messages" id="chat-messages"></div>
+      <!-- 第1天引导：预设问题（差异化） -->
+      <div class="preset-questions" id="preset-questions" style="display:none;">
+        <div class="preset-header">
+          <span>💡 建议问题（点击直接发送）</span>
+          <button onclick="hidePresets()">隐藏</button>
+        </div>
+        <div class="preset-group">◆ 了解世界</div>
+        <div class="preset-chips" id="preset-world"></div>
+        <div class="preset-group" style="margin-top:6px;">◆ 打听其他人</div>
+        <div class="preset-chips" id="preset-people"></div>
+      </div>
+      <div class="chat-input">
+        <input id="chat-input-text" placeholder="输入消息……" maxlength="200" onkeydown="if(event.key==='Enter')sendMessage()">
+        <button id="chat-send-btn" onclick="sendMessage()">发送</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 聊天记录弹窗 -->
+  <div class="history-overlay" id="history-overlay">
+    <div class="history-window">
+      <div class="history-header">
+        <span>📜 全部聊天记录</span>
+        <button onclick="closeHistory()">✕ 关闭</button>
+      </div>
+      <div class="history-filter">
+        <label>类型：
+          <select id="history-kind" onchange="loadHistory()">
+            <option value="">全部</option>
+            <option value="player_npc">玩家 ↔ NPC</option>
+            <option value="npc_npc">NPC ↔ NPC</option>
+          </select>
+        </label>
+        <label>NPC：
+          <select id="history-npc" onchange="loadHistory()">
+            <option value="">全部</option>
+          </select>
+        </label>
+        <label>天数：
+          <select id="history-day" onchange="loadHistory()">
+            <option value="">全部</option>
+          </select>
+        </label>
+        <button onclick="loadHistory()">🔄 刷新</button>
+        <span class="muted" id="history-count" style="margin-left:auto;font-size:11px;"></span>
+      </div>
+      <div class="history-list" id="history-list">
+        <div class="history-empty">加载中……</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API = (() => {
+      const { protocol, hostname, port } = window.location;
+      if ((hostname === "127.0.0.1" || hostname === "localhost") && port === "5500") {
+        return "http://127.0.0.1:8080";
+      }
+      return `${protocol}//${window.location.host}`;
+    })();
+    const $ = id => document.getElementById(id);
+    const labels = { residential: "居住区", square: "补给广场", fog: "毒雾搜集区", campfire: "篝火营地" };
+    // NPC names and roles are supplied by the backend's authoritative profiles.
+    const names = { player: "石仁磊" };
+
+    let currentDay = 1;
+    let currentRound = 1;
+    let currentPhase = "round_1_chat";
+    const ROUND1_REQUIRED_TALKS = 1;
+    // 第四回合只在前端保存本回合的交互状态，避免重复投票并保留值班选择。
+    const round4State = { day: null, voted: false, votedTarget: "", duty: [], dutyReady: false, dutyVoteResults: {}, dutyVoteRunning: false, dutyVoteOpen: false, playerDutyVote: "", groupMessages: [], volunteers: [], playerVolunteer: false };
+    let roundCompleted = [false, false, false, false];
+    let latestCharacters = [];
+    let chatNpcId = null;
+    let chatNpcName = "";
+    let gameInstanceId = null;
+    let chatGameEpoch = 0;
+    let chatRequestSequence = 0;
+    const round2ConversationState = {
+      day: null,
+      started: false,
+      complete: false,
+      groups: [],
+      overheardGroupId: null,
+      overheardGroupIds: [],
+      maxOverhears: 2,
+      loading: false,
+      error: "",
+    };
+    const chatStateByNpc = {};
+    let presetsHidden = false;
+    // 记录每个 NPC 已问过的预设问题，避免重复
+    const askedPresets = {};   // { npcId: Set<question> }
+    // 玩家进入过哪些 NPC 的聊天窗（用于首次加载历史）
+    const openedChats = new Set();
+
+    // ═══════════════════  开始菜单 / 存档  ═══════════════════
+    // 菜单支持：新开游戏 / 继续游戏 / 读取存档 / 跳过教程
+    let gameStarted = false;
+    let lastToastMessage = "";
+    let lastToastAt = 0;
+
+    function openMenu() {
+      $("menu-overlay").classList.add("open");
+      window.scrollTo(0, 0);
+      updateMenuSessionState();
+      void syncGameSessionStatus();
+    }
+
+    function updateMenuSessionState() {
+      $("menu-continue-btn").style.display = gameStarted ? "" : "none";
+      $("menu-hint").textContent = gameStarted
+        ? "游戏进行中。点\"继续游戏\"回到当前进度，或\"保存并退出\"回到菜单。"
+        : "💡 第 1 天与 NPC 聊天时会有预设问题引导你了解世界观和其他人。随时可点顶部 📖 图标返回本菜单。";
+    }
+    function closeMenu() { $("menu-overlay").classList.remove("open"); }
+
+    async function startGame(skipHint) {
+      const button = $(skipHint ? "menu-skip-btn" : "menu-start-btn");
+      button.disabled = true;
+      try {
+        const result = await request("/game/reset", { skip_tutorial: Boolean(skipHint) });
+        if (!result.ok) throw new Error("后端未确认新游戏已创建");
+        invalidateChatRequests(true);
+        resetFrontendGameState(skipHint);
+        setGameInstance(result.state?.session?.game_instance_id);
+        applyAuthoritativeFlow(result.state?.flow);
+        try { localStorage.setItem("mist_island_seen_menu", "1"); } catch(_) {}
+        await refresh(true);
+        await syncGameSessionStatus();
+        await loadGameProgress();
+        gameStarted = true;
+        updateMenuSessionState();
+        closeMenu();
+      } catch (e) {
+        gameStarted = false;
+        updateMenuSessionState();
+        toast(`❌ 开始新游戏失败：${e.message}`, true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function continueGame() {
+      const button = $("menu-continue-btn");
+      button.disabled = true;
+      try {
+        const status = await getGameSessionStatus();
+        if (!status.session?.active) {
+          gameStarted = false;
+          updateMenuSessionState();
+          toast("当前没有可继续的游戏，请开始新游戏或读取存档", true);
+          return;
+        }
+        await refresh(true);
+        await syncGameSessionStatus();
+        await loadGameProgress();
+        gameStarted = true;
+        updateMenuSessionState();
+        closeMenu();
+        toast("已继续当前游戏");
+      } catch (e) {
+        gameStarted = false;
+        updateMenuSessionState();
+        toast(`无法继续游戏：${e.message}`, true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function quickSave() {
+      const button = $("quick-save-btn");
+      button.disabled = true;
+      try {
+        await saveGameProgress();
+        const r = await request("/snapshot/save", {});
+        toast(`✅ 已保存到 ${r.path.split(/[\\/]/).pop()}`);
+      } catch (e) {
+        toast(`❌ 保存失败：${e.message}`, true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function saveAndExit() {
+      const button = $("save-exit-btn");
+      button.disabled = true;
+      try {
+        await saveGameProgress();
+        await request("/snapshot/save", {});
+        toast("✅ 已保存，返回菜单");
+        setTimeout(() => openMenu(), 300);
+      } catch (e) {
+        toast(`❌ 保存失败：${e.message}`, true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function loadSaveFromMenu() {
+      const button = $("menu-load-btn");
+      button.disabled = true;
+      try {
+        const r = await request("/snapshot/load", {});
+        invalidateChatRequests(true);
+        await refresh(true);
+        await syncGameSessionStatus();
+        await loadGameProgress();
+        gameStarted = true;
+        updateMenuSessionState();
+        closeMenu();
+        toast(`✅ 已读取存档：${r.path.split(/[\\/]/).pop()}`);
+      } catch (e) {
+        toast(`❌ 读档失败（可能没有存档文件）：${e.message}`, true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    // 简易气泡提示
+    function toast(msg, isError) {
+      const now = Date.now();
+      if (msg === lastToastMessage && now - lastToastAt < 2000) return;
+      lastToastMessage = msg;
+      lastToastAt = now;
+      let el = document.getElementById("__toast");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "__toast";
+        el.style.cssText = "position:fixed;top:20px;left:50%;transform:translateX(-50%);padding:10px 20px;border-radius:8px;font-weight:700;z-index:300;box-shadow:0 4px 16px rgba(0,0,0,.2);transition:opacity .3s;";
+        document.body.appendChild(el);
+      }
+      el.style.background = isError ? "#fff0ef" : "#e5f5ed";
+      el.style.color = isError ? "#9c322b" : "#174a35";
+      el.style.border = `1px solid ${isError ? "#d76b61" : "#174a35"}`;
+      el.textContent = msg;
+      el.style.opacity = "1";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.opacity = "0"; }, 2500);
+    }
+
+    (function bootMenu(){
+      // 每次刷新页面都弹菜单——玩家需要主动点"开始/继续/读档"
+      $("menu-overlay").classList.add("open");
+      updateMenuSessionState();
+    })();
+
+    // ═══════════════════  预设问题（第1天差异化引导）  ═══════════════════
+    // 通用世界观问题（所有 NPC 都能问）
+    const PRESET_WORLD_COMMON = [
+      "你是怎么来到这座岛的？",
+      "你觉得救援船真的会来吗？",
+      "你身上还剩多少物资？",
+      "明天进迷雾你打算和谁一起？",
+      "如果我邀请你组队，你会答应吗？",
+      "你更愿意两人小队还是三人小队？",
+    ];
+    // 差异化：针对每个 NPC 身份的专属世界观问题
+    const PRESET_WORLD_BY_NPC = {
+      npc_doctor: ["这毒雾里到底藏着什么？会致命吗？", "缺水和缺食物，哪个死得更快？", "如果只能救一个人，你会怎么选？", "带你的话，我需要注意什么？"],
+      npc_mayor:  ["你在岛外做什么生意？岛上有的赚吗？", "你觉得现在有什么东西最值钱？", "你手里现在还有多少囤货？", "组队之后利益怎么分你才干？"],
+      npc_witness:["你以前在学校学的什么？", "你觉得我们能撑到第五天吗？", "如果被投票流放你会怎么办？", "你想跟我一起进雾吗？"],
+      npc_04:     ["毒雾区那边你去过吗？有什么危险？", "谁体力最差、最容易掉队？", "你更愿意二人组还是三人组进迷雾？", "明天你打算跟谁搭档？"],
+      npc_05:     ["你以前是做什么工作的？", "岛上现在最需要防谁？", "夜间的怪物你听到过什么动静？", "如果我拉你组队你会同意吗？"],
+      npc_06:     ["你觉得投票选谁上船最公平？", "以前你们单位怎么处理这种争议？", "如果有人囤积资源不分享该怎么办？", "按规矩说，队里怎么分账最公平？"],
+      npc_07:     ["你平时都在观察什么？", "有没有谁的行为让你觉得不太对劲？", "你觉得谁最有可能在搜集时背叛？", "你会挑谁做搭档？"],
+      npc_08:     ["你打过架吗？岛上你打得过谁？", "你觉得谁是最没用的那个？", "如果救援船不来了，你打算怎么办？", "跟我一队你敢不敢？"],
+    };
+    // 差异化：打听他人的措辞（用 {name} 占位）
+    const PRESET_PEOPLE_STYLE = {
+      npc_doctor: "从医生角度看，{name}身体状况怎么样？",
+      npc_mayor:  "{name}身上有什么值得交易的吗？",
+      npc_witness:"{name}人怎么样，会不会害我？",
+      npc_04:     "干活的时候{name}靠谱吗？",
+      npc_05:     "你怎么看{name}，值得拉拢吗？",
+      npc_06:     "按规矩说，{name}是不是有点不守规矩？",
+      npc_07:     "{name}最近有没有什么反常举动？",
+      npc_08:     "{name}这人打得过还是打不过？",
+    };
+    // 通用打听措辞
+    const PRESET_PEOPLE_DEFAULT = "你怎么看{name}？";
+
+    // 每个 NPC 的问题池只生成一次并缓存，避免重渲染时随机变化
+    const presetCache = {};
+
+    function buildPresetQuestions(npcId) {
+      if (presetCache[npcId]) return presetCache[npcId];
+      const world = [...PRESET_WORLD_COMMON, ...(PRESET_WORLD_BY_NPC[npcId] || [])];
+      const styleTpl = PRESET_PEOPLE_STYLE[npcId] || PRESET_PEOPLE_DEFAULT;
+      // 从其他 NPC 里随机挑 3 个当"打听对象"
+      const others = Object.entries(names).filter(([id]) => id !== 'player' && id !== npcId);
+      // Fisher–Yates 洗牌
+      for (let i = others.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [others[i], others[j]] = [others[j], others[i]];
+      }
+      const picks = others.slice(0, 3).map(([id, nm]) => styleTpl.replace("{name}", nm));
+      presetCache[npcId] = { world, people: picks };
+      return presetCache[npcId];
+    }
+
+    function renderPresetQuestions() {
+      const day = parseInt($("day-label").textContent) || 1;
+      const panel = $("preset-questions");
+      // 只在第1天+回合1显示，且用户没手动隐藏
+      if (day !== 1 || currentRound !== 1 || presetsHidden || !chatNpcId) {
+        panel.style.display = "none"; return;
+      }
+      const asked = askedPresets[chatNpcId] || new Set();
+      const { world, people } = buildPresetQuestions(chatNpcId);
+      const worldLeft = world.filter(q => !asked.has(q));
+      const peopleLeft = people.filter(q => !asked.has(q));
+      // 全部问完了就把面板收起
+      if (!worldLeft.length && !peopleLeft.length) {
+        panel.style.display = "none"; return;
+      }
+      $("preset-world").innerHTML = worldLeft.map(q =>
+        `<button onclick="sendPreset('${escAttr(q)}')">${escHtml(q)}</button>`
+      ).join("") || `<span class="muted" style="font-size:11px;">（已问完）</span>`;
+      $("preset-people").innerHTML = peopleLeft.map(q =>
+        `<button onclick="sendPreset('${escAttr(q)}')">${escHtml(q)}</button>`
+      ).join("") || `<span class="muted" style="font-size:11px;">（已问完）</span>`;
+      panel.style.display = "block";
+    }
+
+    async function sendPreset(question) {
+      const targetNpcId = chatNpcId;
+      const epoch = chatGameEpoch;
+      if (!targetNpcId) return;
+      $("chat-input-text").value = question;
+      if (await sendMessage()) {
+        if (epoch !== chatGameEpoch) return;
+        if (!askedPresets[targetNpcId]) askedPresets[targetNpcId] = new Set();
+        askedPresets[targetNpcId].add(question);
+        await saveGameProgress();
+        if (chatNpcId === targetNpcId) renderPresetQuestions();
+      }
+    }
+
+    async function hidePresets() {
+      presetsHidden = true;
+      $("preset-questions").style.display = "none";
+      try { await saveGameProgress(); }
+      catch (e) { toast(`教程进度未同步：${e.message}`, true); }
+    }
+
+    function escAttr(s) { return String(s).replace(/'/g, "\\'").replace(/"/g, "&quot;"); }
+    let state = null;
+
+    function updateAuthoritativeProfiles(characters) {
+      Object.keys(names).filter(id => id !== "player").forEach(id => delete names[id]);
+      characters.forEach(character => {
+        if (character.id !== "player" && typeof character.name === "string") names[character.id] = character.name;
+      });
+      $("menu-npcs").innerHTML = characters.filter(character => character.id !== "player").map(character =>
+        `<div class="menu-npc"><span class="n">${escHtml(character.name || character.id)}</span><div class="r">${escHtml(character.role || "幸存者")}</div></div>`
+      ).join("");
+    }
+
+    function resetFrontendGameState(skipHint) {
+      currentDay = 1;
+      currentRound = 1;
+      currentPhase = "round_1_chat";
+      roundCompleted = [false, false, false, false];
+      latestCharacters = [];
+      state = null;
+      chatNpcId = null;
+      chatNpcName = "";
+      resetRound2ConversationState(1);
+      // 预设问题默认展开，不再因"跳过教程"而隐藏（用户可手动收起）
+      presetsHidden = false;
+      Object.keys(askedPresets).forEach(id => delete askedPresets[id]);
+      Object.keys(presetCache).forEach(id => delete presetCache[id]);
+      Object.keys(chatStateByNpc).forEach(id => delete chatStateByNpc[id]);
+      openedChats.clear();
+      Object.assign(round4State, {
+        day: null, voted: false, votedTarget: "", duty: [], dutyReady: false,
+        dutyVoteResults: {}, dutyVoteRunning: false, dutyVoteOpen: false,
+        playerDutyVote: "", groupMessages: [], volunteers: [], playerVolunteer: false
+      });
+      $("chat-overlay").classList.remove("open");
+      $("history-overlay").classList.remove("open");
+      $("preset-questions").style.display = "none";
+      $("npc-dialogue-content").innerHTML = "";
+      $("npc-dialogue-viewer").style.display = "none";
+    }
+
+    // ═══════════════════  API  ═══════════════════
+    class ApiError extends Error {
+      constructor(message, options = {}) {
+        super(message);
+        this.name = "ApiError";
+        this.status = options.status || 0;
+        this.code = options.code || "";
+        this.path = options.path || "";
+        this.kind = options.kind || "unknown";
+        this.cause = options.cause;
+      }
+    }
+    function setConnectionStatus(status, message) {
+      const host = $("connection-status");
+      host.dataset.status = status;
+      $("connection-status-text").textContent = message;
+      $("connection-retry").style.display = status === "online" ? "none" : "";
+    }
+    function updateConnectionFromError(error) {
+      const offline = error instanceof ApiError && ["network", "timeout"].includes(error.kind);
+      setConnectionStatus(offline ? "offline" : "degraded", offline ? "无法连接游戏后端" : "游戏服务响应异常");
+      console.error("API request failed", { path: error.path, status: error.status, kind: error.kind, message: error.message });
+    }
+    async function call(path, options = {}) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), options.timeoutMs || 30000);
+      let abortedByCaller = false;
+      const abortFromCaller = () => { abortedByCaller = true; controller.abort(); };
+      options.signal?.addEventListener("abort", abortFromCaller, { once: true });
+      try {
+        const { signal, timeoutMs, ...fetchOptions } = options;
+        const response = await fetch(API + path, { ...fetchOptions, signal: controller.signal });
+        const contentType = response.headers.get("content-type") || "";
+        let data;
+        try {
+          data = contentType.includes("application/json") ? await response.json() : null;
+        } catch (cause) {
+          throw new ApiError("游戏服务返回了无效数据，请稍后重试。", { path, status: response.status, kind: "format", cause });
+        }
+        if (!data || typeof data !== "object") {
+          throw new ApiError("游戏服务返回了无效数据，请稍后重试。", { path, status: response.status, kind: "format" });
+        }
+        if (!response.ok || data.ok === false) {
+          throw new ApiError(data.error || data.message || "游戏服务拒绝了该请求。", { path, status: response.status, code: data.code || "", kind: "http" });
+        }
+        setConnectionStatus("online", "后端已连接");
+        return data;
+      } catch (error) {
+        const apiError = error instanceof ApiError ? error : new ApiError(
+          error?.name === "AbortError"
+            ? (abortedByCaller ? "请求已取消" : "请求超时，请检查后端服务后重试。")
+            : "无法连接游戏后端，请确认启动游戏服务后重试。",
+          { path, kind: error?.name === "AbortError" ? (abortedByCaller ? "cancelled" : "timeout") : "network", cause: error }
+        );
+        if (apiError.kind !== "cancelled") updateConnectionFromError(apiError);
+        throw apiError;
+      } finally {
+        clearTimeout(timeout);
+        options.signal?.removeEventListener("abort", abortFromCaller);
+      }
+    }
+    async function request(path, payload, options = {}) {
+      return call(path, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    }
+    async function retryConnection() {
+      setConnectionStatus("connecting", "正在连接游戏服务……");
+      try {
+        const health = await call("/health");
+        if (!health.ok) throw new ApiError("后端健康检查未通过。", { path: "/health", kind: "format" });
+        await syncGameSessionStatus();
+        toast("后端连接已恢复");
+      } catch (e) {
+        gameStarted = false;
+        updateMenuSessionState();
+        toast(`连接失败：${e.message}`, true);
+      }
+    }
+    let progressSaveChain = Promise.resolve();
+    function serializeFrontendProgress() {
+      const asked = {};
+      Object.entries(askedPresets).forEach(([npcId, questions]) => {
+        asked[npcId] = [...questions];
+      });
+      return {
+        asked_presets: asked,
+        presets_hidden: presetsHidden,
+        round4: {
+          day: round4State.day,
+          voted: round4State.voted,
+          voted_target: round4State.votedTarget,
+          duty: [...round4State.duty],
+          duty_ready: round4State.dutyReady,
+          duty_vote_results: { ...round4State.dutyVoteResults },
+          duty_vote_open: round4State.dutyVoteOpen,
+          player_duty_vote: round4State.playerDutyVote,
+          group_messages: round4State.groupMessages.map(message => ({ speaker: message.speaker, content: message.content })),
+          volunteers: [...round4State.volunteers],
+          player_volunteer: round4State.playerVolunteer,
+        },
+      };
+    }
+    function saveGameProgress(progress = serializeFrontendProgress()) {
+      progressSaveChain = progressSaveChain.catch(() => {}).then(async () => {
+        const result = await request("/game/progress", { progress });
+        if (!result.ok || !result.progress) throw new Error("后端未确认流程进度");
+        return result.progress;
+      });
+      return progressSaveChain;
+    }
+    async function loadGameProgress() {
+      const result = await call("/game/progress");
+      if (!result.ok || !result.progress || !result.flow) throw new Error("后端返回了无效的流程进度");
+      applyGameProgress(result.progress, result.flow);
+    }
+    function applyGameProgress(progress, flow) {
+      if (!progress || !Number.isInteger(progress.current_round) || !Array.isArray(progress.round_completed) || progress.round_completed.length !== 4 || !progress.round4) {
+        throw new Error("无法恢复无效的流程进度");
+      }
+      if (!flow || !Number.isInteger(flow.day) || !Number.isInteger(flow.round) || typeof flow.phase !== "string" || flow.round !== progress.current_round) {
+        throw new Error("后端回合和阶段状态不一致");
+      }
+      const previousDay = currentDay;
+      currentDay = flow.day;
+      if (previousDay !== currentDay) resetRound2ConversationState(currentDay);
+      const _prevRound = currentRound;
+      currentRound = flow.round;
+      currentPhase = flow.phase;
+      roundCompleted = [...progress.round_completed];
+      presetsHidden = Boolean(progress.presets_hidden);
+      openedChats.clear();
+      (progress.talked_npc_ids || []).forEach(id => openedChats.add(id));
+      Object.keys(askedPresets).forEach(id => delete askedPresets[id]);
+      Object.entries(progress.asked_presets || {}).forEach(([id, questions]) => {
+        askedPresets[id] = new Set(questions);
+      });
+      const r4 = progress.round4;
+      Object.assign(round4State, {
+        day: r4.day, voted: Boolean(r4.voted), votedTarget: r4.voted_target || "",
+        duty: [...(r4.duty || [])], dutyReady: Boolean(r4.duty_ready),
+        dutyVoteResults: { ...(r4.duty_vote_results || {}) }, dutyVoteRunning: false,
+        dutyVoteOpen: Boolean(r4.duty_vote_open), playerDutyVote: r4.player_duty_vote || "",
+        groupMessages: (r4.group_messages || []).map(message => ({ speaker: message.speaker, content: message.content })),
+        volunteers: [...(r4.volunteers || [])], playerVolunteer: Boolean(r4.player_volunteer),
+      });
+      if (_prevRound !== flow.round) {
+        setRound(flow.round);
+      } else {
+        updateNextRoundButtonState();
+      }
+      renderCharacters();
+    }
+    function applyAuthoritativeFlow(flow) {
+      if (!flow || !Number.isInteger(flow.day) || !Number.isInteger(flow.round) || typeof flow.phase !== "string") {
+        throw new Error("后端返回了无效的回合阶段");
+      }
+      const previousDay = currentDay;
+      currentDay = flow.day;
+      if (previousDay !== currentDay) resetRound2ConversationState(currentDay);
+      currentPhase = flow.phase;
+      // currentRound is a display cache and only changes from server responses.
+      if (currentRound !== flow.round) setRound(flow.round);
+    }
+    function applyAuthoritativeRound1Progress(progress) {
+      if (!progress || !Array.isArray(progress.talked_npc_ids) || !Array.isArray(progress.round_completed)) {
+        throw new Error("后端返回了无效的第一回合进度");
+      }
+      openedChats.clear();
+      progress.talked_npc_ids.forEach(id => openedChats.add(id));
+      roundCompleted[0] = Boolean(progress.round_completed[0]);
+      updateNextRoundButtonState();
+    }
+    async function getGameSessionStatus() {
+      const status = await call("/game/status");
+      if (!status.ok || typeof status.session?.active !== "boolean" || typeof status.session?.game_instance_id !== "string") {
+        throw new Error("后端返回了无效的游戏会话状态");
+      }
+      return status;
+    }
+    function setGameInstance(instanceId) {
+      if (typeof instanceId === "string" && instanceId && instanceId !== gameInstanceId) {
+        invalidateChatRequests(true);
+        gameInstanceId = instanceId;
+      }
+    }
+    function invalidateChatRequests(clearState = false) {
+      chatGameEpoch += 1;
+      Object.values(chatStateByNpc).forEach(chat => chat.pending?.controller.abort());
+      if (clearState) {
+        Object.keys(chatStateByNpc).forEach(id => delete chatStateByNpc[id]);
+        chatNpcId = null;
+        chatNpcName = "";
+        $("chat-overlay").classList.remove("open");
+      }
+    }
+    async function syncGameSessionStatus() {
+      try {
+        const status = await getGameSessionStatus();
+        gameStarted = status.session.active;
+        setGameInstance(status.session.game_instance_id);
+        applyAuthoritativeFlow(status.flow);
+        updateMenuSessionState();
+        return status.session.active;
+      } catch (e) {
+        gameStarted = false;
+        updateMenuSessionState();
+        toast(`无法连接游戏后端：${e.message}`, true);
+        return false;
+      }
+    }
+    // NPC 投票不应因单个模型请求卡住整个回合；超时后由本地规则兜底。
+    async function requestWithTimeout(path, payload, timeoutMs = 5000) {
+      return request(path, payload, { timeoutMs });
+    }
+
+    // ═══════════════════  刷新状态  ═══════════════════
+    async function refresh(throwOnError = false) {
+      setConnectionStatus("connecting", "正在加载游戏状态……");
+      try {
+        const [s, ev, progress] = await Promise.all([call("/state"), call("/events?limit=30"), call("/game/progress")]);
+        if (!s.world || !Array.isArray(s.characters) || !Array.isArray(ev.events)) {
+          throw new ApiError("游戏状态数据不完整，请稍后重试。", { path: "/state", kind: "format" });
+        }
+        const nextCharacters = s.characters;
+        $("day-label").textContent = s.world?.day || 1;
+        $("alive-label").textContent = s.world?.alive_count || 0;
+        state = s;
+        applyAuthoritativeFlow(s.flow);
+        if (progress.ok && progress.progress && progress.flow) applyGameProgress(progress.progress, progress.flow);
+        latestCharacters = nextCharacters;
+        updateAuthoritativeProfiles(nextCharacters);
+        renderCharacters();
+        renderEvents(ev.events || []);
+        sendMapState();
+        setConnectionStatus("online", "后端已连接");
+        return true;
+      } catch (e) {
+        updateConnectionFromError(e);
+        toast(`游戏状态加载失败：${e.message}`, true);
+        if (throwOnError) throw e;
+        return false;
+      }
+    }
+
+    function sendMapState() {
+      const f = $("map-frame");
+      if (f.contentWindow) f.contentWindow.postMessage({ type: "role4-state", characters: latestCharacters }, "*");
+    }
+    $("map-frame").addEventListener("load", sendMapState);
+
+    function renderCharacters() {
+      // 顺便刷新玩家状态面板（食物/水）
+      renderPlayerStatus();
+      $("characters").innerHTML = latestCharacters.map((c, i) => {
+        const duty = c.is_on_shift ? " · 值班" : "";
+        const dead = c.alive ? "" : " · 💀淘汰";
+        const sel = c.id === chatNpcId ? " selected" : "";
+        const gender = c.gender ? escHtml(c.gender) : "";
+        const age = (c.age != null) ? escHtml(String(c.age)) + "岁" : "";
+        const role = c.role ? escHtml(c.role) : "";
+        const meta = [gender, age, role].filter(Boolean).join(" · ");
+        return `<div class="card${sel}" data-id="${c.id}" onclick="onCharClick('${c.id}')">
+          <strong>${names[c.id] || c.id}</strong><br>
+          ${meta ? `<span class="muted" style="font-size:11px">${meta}</span><br>` : ""}
+          <span class="muted">${c.alive ? "存活" : "已淘汰"}${duty}${dead}</span>
+        </div>`;
+      }).join("");
+    }
+
+    function renderPlayerStatus() {
+      const host = $("player-status");
+      if (!host) return;
+      const p = latestCharacters.find(c => c.id === "player");
+      if (!p) { host.style.display = "none"; return; }
+      // inventory 可能来自 c.private_inventory / c.inventory
+      const inv = p.private_inventory || p.inventory || {};
+      const food = inv.food != null ? inv.food : "?";
+      const water = inv.water != null ? inv.water : "?";
+      const gender = p.gender || "";
+      const age = (p.age != null) ? p.age + "岁" : "";
+      host.style.display = "";
+      host.innerHTML = `
+        <span style="margin-right:12px"><b>🧍 我</b> ${escHtml(names.player || "石仁磊")} ${escHtml([gender,age].filter(Boolean).join("·"))}</span>
+        <span style="margin-right:12px">🍖 食物 <b style="color:#f0c674">${escHtml(String(food))}</b></span>
+        <span>💧 水 <b style="color:#7dc8ff">${escHtml(String(water))}</b></span>`;
+    }
+
+    function onCharClick(id) {
+      if (id === "player") return;
+      const c = latestCharacters.find(x => x.id === id);
+      if (!c) return;
+      const duty = c.is_on_shift ? "值班中" : "未值班";
+      $("character-detail").textContent =
+        `${names[id] || id}：${c.alive ? "存活" : "已淘汰"} · ${duty}`;
+      if (currentPhase === "round_1_chat" && c.alive) openChat(id);
+      if (currentPhase === "round_2_entry" && c.alive) triggerNpcDialogue(id);
+    }
+
+    function renderEvents(events) {
+      if (!events.length) { $("events").innerHTML = '<p class="muted">暂无公开事件。</p>'; return; }
+      $("events").innerHTML = events.slice().reverse().slice(0, 30).map(ev => {
+        const a = names[ev.actor_id] || ev.actor_id || "系统";
+        const t = ev.target_id ? ` → ${names[ev.target_id] || ev.target_id}` : "";
+        const loc = labels[ev.location_id] || ev.location_id || "";
+        const ts = ev.timestamp != null ? `步骤 ${ev.timestamp}` : "";
+        return `<div style="padding: 5px 0; border-bottom: 1px solid #eef3ee;">
+          <strong>${ev.event_type || "event"}</strong> ${a}${t}
+          <span class="muted" style="float:right">${loc} ${ts}</span>
+        </div>`;
+      }).join("");
+    }
+
+    // ═══════════════════  回合控制  ═══════════════════
+    const roundInfo = [
+      "当前：玩家-NPC交谈回合 — 点击任一NPC卡打开对话框，可以跟他们聊天套话、试探态度。聊完点击下方按钮进入下一回合。",
+      "当前：NPC间交谈回合 — 点击NPC卡查看他们之间的对话内容。你在偷听他们私下的对话，可以了解岛上的暗流涌动。",
+      "当前：组队搜集回合 — 选择一个NPC，移动到毒雾搜集区(fog)一起搜集物资。可选择合作或背叛。",
+      "当前：篝火投票回合 — 投票流放一名幸存者，并安排今晚值班的三人。"
+    ];
+
+    function setRound(r) {
+      currentRound = r;
+      document.querySelectorAll(".round-step").forEach(el => {
+        const n = parseInt(el.dataset.round);
+        el.classList.remove("active", "done");
+        if (n < r) el.classList.add("done");
+        if (n === r) el.classList.add("active");
+      });
+      $("round-info").textContent = roundInfo[r - 1];
+      $("next-round").textContent = r >= 4 ? "全部回合完成，执行每日结算 →" : `完成当前回合，进入下一回合 →`;
+      $("npc-dialogue-viewer").style.display = r === 2 ? "block" : "none";
+      renderRoundActions();
+      if (r === 2) {
+        if (round2ConversationState.day !== currentDay) {
+          resetRound2ConversationState(currentDay);
+        }
+        renderRound2ConversationPanel();
+        startRound2Conversations();
+      }
+      if (currentRound === 4) {
+        appendRound4GroupChat();
+        refreshRound4DutyPolicy();
+        startRound4NpcAutoTick();
+      } else {
+        stopRound4NpcAutoTick();
+      }
+      updateNextRoundButtonState();
+    }
+
+    function isCurrentRoundComplete() {
+      return currentRound !== 1 || openedChats.size >= ROUND1_REQUIRED_TALKS;
+    }
+
+    function updateNextRoundButtonState() {
+      const skipBtn = $("force-skip-round");
+      if (skipBtn) skipBtn.style.display = (currentRound >= 4) ? "none" : "";
+      const button = $("next-round");
+      if (currentRound === 1) {
+        const remaining = Math.max(0, ROUND1_REQUIRED_TALKS - openedChats.size);
+        button.disabled = remaining > 0;
+        $("round-info").textContent = remaining > 0
+          ? `当前：玩家-NPC交谈回合。尚需与 ${remaining} 名幸存者完成对话。`
+          : "第一回合已完成，可以进入下一回合。";
+        return;
+      }
+      if (currentRound === 2) {
+        button.disabled = !round2ConversationState.complete;
+        $("round-info").textContent = round2ConversationState.complete
+          ? "第二回合 NPC 私聊已全部生成。你可以随时点击「偷听这组」翻看任意组，点击按钮结束第二回合。"
+          : "第二回合：NPC 正在私下寻找口头组队对象。对话组未全部生成前不能结束本回合。";
+        return;
+      }
+      if (currentRound === 3) {
+        const complete = !!(round3State && round3State.complete);
+        button.disabled = !complete;
+        $("round-info").textContent = complete
+          ? "所有幸存者已组队，可以结束第三回合。"
+          : "第三回合：在篝火群聊里协商组队，所有存活者必须加入 2/3 人小队才能进入下一回合。";
+        return;
+      }
+      button.disabled = currentRound >= 4;
+    }
+
+    function renderBaseRoundActions() {
+      const div = $("round-actions");
+      if (currentRound === 1) {
+        div.innerHTML = '<p class="muted">点击左侧幸存者卡片即可开启对话。每位NPC都有自己的性格和目的，试探他们的态度吧。</p>';
+      } else if (currentRound === 2) {
+        div.innerHTML = '<p class="muted">NPC 会私下寻找 2-3 人口头组队，也可能同时答应别人。你可以自由偷听所有对话组（GAME_INTRO 已更新，不再限次数）。全部对话生成完后，才能手动结束本回合。</p>';
+      } else if (currentRound === 3) {
+        div.innerHTML = `
+          <div id="round3-panel" style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:#243a2c;border-radius:6px">
+              <strong style="color:#95ec69">篝火群聊 · 组队协商</strong>
+              <span id="round3-status" class="muted" style="font-size:12px">加载中…</span>
+            </div>
+            <div id="round3-teams" style="font-size:12px;color:#a9c5b3"></div>
+            <div id="round3-messages" style="height:260px;overflow-y:auto;background:#1c2621;border:1px solid #2b3a2f;border-radius:6px;padding:8px;display:flex;flex-direction:column;gap:6px"></div>
+            <div style="display:flex;gap:6px">
+              <input id="round3-input" type="text" placeholder="在群聊里说点什么…" style="flex:1;padding:6px;border-radius:4px;border:1px solid #2b3a2f;background:#131b16;color:#e9f1ec" />
+              <button onclick="doRound3Send()">发送</button>
+              <button onclick="openRound3InviteDialog()">邀请组队</button>
+            </div>
+            <div id="round3-team-chat-box" style="display:none;border-top:1px dashed #2b3a2f;padding-top:6px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+                <strong style="color:#f0c674;font-size:13px">🔒 队内小群聊 · 讨论合作/背叛</strong>
+                <span id="round3-team-name" class="muted" style="font-size:11px"></span>
+              </div>
+              <div id="round3-team-messages" style="height:180px;overflow-y:auto;background:#211a10;border:1px solid #3a2b16;border-radius:6px;padding:6px;display:flex;flex-direction:column;gap:6px"></div>
+              <div style="display:flex;gap:6px;margin-top:4px">
+                <input id="round3-team-input" type="text" placeholder="队内说点什么，套一下队友底细…" style="flex:1;padding:6px;border-radius:4px;border:1px solid #3a2b16;background:#1a1509;color:#e9f1ec" />
+                <button onclick="doRound3TeamSend()">队内发送</button>
+              </div>
+            </div>
+            <div id="round3-gather-box" style="border-top:1px dashed #2b3a2f;padding-top:6px">
+              <div id="round3-gather-hint" class="muted" style="font-size:12px;margin-bottom:4px">你尚未加入队伍，先在群聊里组队。</div>
+              <button onclick="doGather('cooperate')" disabled id="btn-gather-coop">合作搜集🤝</button>
+              <button onclick="doGather('betray')" class="danger" disabled id="btn-gather-betray" style="margin-left:4px">背叛搜集🔪</button>
+            </div>
+          </div>
+        `;
+        startRound3Polling();
+      } else if (currentRound === 4) {
+        const opts = latestCharacters.filter(c => c.alive && c.id !== "player").map(c => `<option value="${c.id}">${names[c.id] || c.id}</option>`).join("");
+        div.innerHTML = `
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+            <label>投票流放: <select id="vote-target">${opts}</select></label>
+            <button onclick="doVote()" class="danger">投出流放票</button>
+            <span class="muted" id="vote-count">未投票</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:8px">
+            <button onclick="doAssignDuty()">确定值班名单（自动选3人）</button>
+            <span class="muted" id="duty-status">未分配</span>
+          </div>
+        `;
+      }
+    }
+
+    // ═══════════════════  聊天  ═══════════════════
+    // 每个 NPC 独立保存聊天窗 HTML，切换 NPC 时互不干扰（微信式）
+    // 保留原有前三回合渲染逻辑，只替换第四回合的显示和交互。
+    const renderRoundActionsBeforeRound4 = renderBaseRoundActions;
+    function syncRound4Day() {
+      const day = Number(state?.world?.day || 1);
+      if (round4State.day !== day) {
+        round4State.day = day;
+        round4State.voted = false;
+        round4State.votedTarget = "";
+        round4State.duty = [];
+        round4State.dutyReady = false;
+        round4State.dutyVoteResults = {};
+        round4State.dutyVoteRunning = false;
+        round4State.dutyVoteOpen = false;
+        round4State.playerDutyVote = "";
+        round4State.groupMessages = [];
+        round4State.volunteers = [];
+        round4State.playerVolunteer = false;
+      }
+    }
+
+    function renderRoundActions() {
+      if (currentRound !== 4) {
+        renderRoundActionsBeforeRound4();
+        return;
+      }
+      syncRound4Day();
+      const alive = latestCharacters.filter(c => c.alive && c.id !== "player");
+      const currentDuty = state?.shift?.current?.length ? state.shift.current : round4State.duty;
+      const selectedDuty = new Set(currentDuty);
+      const voteOptions = alive.map(c => `<option value="${c.id}"${c.id === round4State.votedTarget ? " selected" : ""}>${names[c.id] || c.id}</option>`).join("");
+      const dutyOptions = alive.map(c => `
+        <label style="display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid #d9e8de;border-radius:6px;background:${selectedDuty.has(c.id) ? "#e8f6ed" : "#fff"}">
+          <input type="checkbox" name="duty-member" value="${c.id}" ${selectedDuty.has(c.id) ? "checked" : ""} onchange="toggleDutyMember(this)">
+          <span>${names[c.id] || c.id}</span>
+        </label>`).join("");
+      $("round-actions").innerHTML = `
+        <div style="padding:10px;border:1px solid #ead8d5;border-radius:8px;background:#fffaf8">
+          <strong>投票流放</strong>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px">
+            <select id="vote-target" ${round4State.voted ? "disabled" : ""}>${voteOptions}</select>
+            <button onclick="doVote()" class="danger" ${round4State.voted ? "disabled" : ""}>${round4State.voted ? "本回合已投票" : "投出流放票"}</button>
+            <span class="muted">${round4State.voted ? `已投给 ${names[round4State.votedTarget] || round4State.votedTarget}` : "每个回合只能投票一次"}</span>
+          </div>
+        </div>
+        <div style="margin-top:10px;padding:10px;border:1px solid #d9e8de;border-radius:8px;background:#f8fcf9">
+          <strong>安排夜间值班</strong>
+          <p class="muted" style="margin:6px 0">请选择恰好 3 名幸存者。值班者将在每日结算时承担额外消耗。</p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px">${dutyOptions || '<span class="muted">暂无可安排的幸存者</span>'}</div>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:8px">
+            <button onclick="doAssignDuty()">确定值班名单</button>
+            <span class="muted" id="duty-status">${round4State.duty.length === 3 ? `值班：${round4State.duty.map(id => names[id] || id).join("、")}` : "尚未确定"}</span>
+          </div>
+        </div>
+        <div style="margin-top:12px">
+          <button id="daily-settlement-btn" onclick="settleDailyFromRound4()" class="danger">⚡ 执行每日结算（推进到下一天）</button>
+        </div>`;
+    }
+
+    function appendRound4GroupChat() {
+      if (currentRound !== 4 || $("round4-group-chat")) return;
+      const panel = document.createElement("div");
+      panel.id = "round4-group-chat";
+      panel.style.cssText = "margin-top:10px;padding:10px;border:1px solid #d8dff0;border-radius:8px;background:#f7f8fc";
+      panel.innerHTML = `
+        <strong>NPC 群聊：协商今晚值班</strong>
+        <p class="muted" style="margin:6px 0">NPC 会自发发言（有目的：为自己拉票 / 揭发他人 / 抹黑对手）。玩家发言后所有 NPC 也会回应。</p>
+        <div id="round4-group-messages" style="max-height:220px;overflow:auto;background:#fff;border:1px solid #e2e5ef;border-radius:6px;padding:8px"></div>
+        <div style="display:flex;gap:6px;margin-top:8px">
+          <input id="round4-group-input" type="text" placeholder="例如：我怀疑XX今天背叛了队友" style="flex:1;min-width:0">
+          <button onclick="sendRound4GroupMessage()">发送</button>
+        </div>`;
+      $("round-actions").appendChild(panel);
+      renderRound4GroupMessages();
+    }
+
+    // Round 4 NPC 自发发言 tick（每 8 秒尝试一次，70% 概率真发言）
+    let _round4TickTimer = null;
+    function startRound4NpcAutoTick() {
+      stopRound4NpcAutoTick();
+      // 进入 Round 4 立刻发一句破冰
+      setTimeout(() => tickRound4Npc(true), 800);
+      _round4TickTimer = setInterval(() => tickRound4Npc(false), 8000);
+    }
+    function stopRound4NpcAutoTick() {
+      if (_round4TickTimer) { clearInterval(_round4TickTimer); _round4TickTimer = null; }
+    }
+    async function tickRound4Npc(force) {
+      if (currentRound !== 4) { stopRound4NpcAutoTick(); return; }
+      if (!force && Math.random() > 0.7) return;
+      try {
+        const recent = round4State.groupMessages.slice(-6).map(m => ({ speaker: m.speaker, content: m.content }));
+        const r = await fetch(API + "/round4/npc_speak", {
+          method: "POST", headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({ recent }),
+        });
+        const data = await r.json();
+        if (data && data.ok && data.content) {
+          round4State.groupMessages.push({ speaker: data.speaker_name, content: data.content, inner_thought: data.inner_thought || "" });
+          renderRound4GroupMessages();
+          saveGameProgress();
+        }
+      } catch (_) { /* 静默 */ }
+    }
+
+    function renderRound4GroupMessages() {
+      const box = $("round4-group-messages");
+      if (!box) return;
+      box.innerHTML = round4State.groupMessages.length
+        ? round4State.groupMessages.map(m => {
+            const inner = (m.speaker !== "玩家" && m.inner_thought) ? `<span class="inner-thought">${escHtml(m.inner_thought)}</span>` : "";
+            return `<div style="margin:5px 0"><b>${escHtml(m.speaker)}</b>：${escHtml(m.content)}${inner}</div>`;
+          }).join("")
+        : '<span class="muted">群聊还没有消息。</span>';
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function refreshRound4DutyPolicy() {
+      if (currentRound !== 4) return;
+      const host = $("round-actions");
+      if (!host) return;
+      let policy = $("round4-duty-policy");
+      if (!policy) {
+        policy = document.createElement("div");
+        policy.id = "round4-duty-policy";
+        policy.style.cssText = "margin-bottom:8px;padding:8px;border-radius:7px;background:#fff8e8;border:1px solid #ead7a6";
+        host.prepend(policy);
+      }
+      const volunteerNames = round4State.volunteers.map(id => names[id] || id);
+      const hasVolunteer = volunteerNames.length > 0 || round4State.playerVolunteer;
+      const volunteersText = [
+        ...(round4State.playerVolunteer ? [names.player || "玩家"] : []),
+        ...volunteerNames,
+      ].join("、");
+      policy.innerHTML = hasVolunteer
+        ? `<strong>自愿值班优先</strong><br><span class="muted">当前自愿者：${escHtml(volunteersText)}。不足 3 人时，再从其他人中投票补足。</span>
+           <button onclick="togglePlayerVolunteer()" style="margin-top:6px">${round4State.playerVolunteer ? "取消我的自愿" : "我自愿值班，争取大家信任"}</button>`
+        : `<strong>无人自愿值班</strong><br><span class="muted">请通过群聊劝说 NPC，或投票选择 3 名值班者。</span>
+           <button onclick="togglePlayerVolunteer()" style="margin-top:6px">我自愿值班，争取大家信任</button>`;
+
+      if (round4State.dutyVoteOpen && !round4State.dutyReady) {
+        const voteCandidates = latestCharacters
+          .filter(c => c.alive && !round4State.volunteers.includes(c.id) && !(c.id === "player" && round4State.playerVolunteer))
+          .map(c => `<option value="${c.id}">${names[c.id] || c.id}</option>`).join("");
+        policy.innerHTML = `<strong>自愿人数不足，需要投票补足</strong><br><span class="muted">请投 1 票，NPC 的投票会随后自动合并。</span><br>
+          <select id="round4-player-duty-vote" style="margin-top:6px">${voteCandidates}</select>
+          <button onclick="submitRound4DutyVote()" style="margin-top:6px">提交我的值班票</button>`;
+      }
+      if (round4State.dutyVoteRunning) {
+        policy.insertAdjacentHTML("afterbegin", '<div style="margin-bottom:6px;color:#8a5a00"><strong>NPC 正在投票，请稍候……</strong>模型响应较慢时可能需要几十秒。</div>');
+        policy.querySelectorAll("button").forEach(button => { button.disabled = true; });
+      }
+      const volunteerSet = new Set(round4State.volunteers);
+      const volunteerCount = round4State.volunteers.length + (round4State.playerVolunteer ? 1 : 0);
+      document.querySelectorAll('input[name="duty-member"]').forEach(input => {
+        if (volunteerSet.has(input.value) && volunteerCount <= 3) {
+          input.checked = true;
+          input.disabled = true;
+        } else {
+          input.disabled = false;
+        }
+      });
+      const legacyDutyButtons = [...host.querySelectorAll('button[onclick="doAssignDuty()"]')]
+        .filter(button => !button.closest("#round4-duty-policy"));
+      legacyDutyButtons.forEach(button => {
+        const dutyPanel = button.parentElement?.parentElement;
+        if (dutyPanel) dutyPanel.style.display = "none";
+      });
+      // 注意顺序：投票选择框不能在这里再次被默认面板覆盖。
+      if (round4State.dutyReady) {
+        policy.innerHTML = `<strong>值班名单已由群聊规则确定</strong><br><span class="muted">${round4State.duty.map(id => names[id] || id).join("、")}</span>
+           <button onclick="doAssignDuty()" style="margin-top:6px">公布并执行值班名单</button>`;
+      } else if (round4State.dutyVoteRunning) {
+        policy.innerHTML = '<strong>NPC 正在投票，请稍候……</strong><br><span class="muted">投票完成后会自动公布补足名单。</span>';
+      } else if (round4State.dutyVoteOpen) {
+        const voteCandidates = latestCharacters
+          .filter(c => c.alive && !round4State.volunteers.includes(c.id) && !(c.id === "player" && round4State.playerVolunteer))
+          .map(c => `<option value="${c.id}">${names[c.id] || c.id}</option>`).join("");
+        policy.innerHTML = `<strong>自愿人数不足，需要投票补足</strong><br><span class="muted">请投 1 票，NPC 的投票会随后自动合并。</span><br>
+          <select id="round4-player-duty-vote" style="margin-top:6px">${voteCandidates}</select>
+          <button onclick="submitRound4DutyVote()" style="margin-top:6px">提交我的值班票</button>`;
+      } else {
+        policy.innerHTML = `<strong>${volunteerCount ? "自愿值班优先" : "暂无自愿值班者"}</strong><br>
+           <span class="muted">${volunteerCount < 3 ? `自愿 ${volunteerCount} 人，还需通过群聊投票补足 ${3 - volunteerCount} 人。` : "自愿人数已达到 3 人，可直接确定。"}</span><br>
+           <button onclick="finalizeRound4Duty()" style="margin-top:6px">${volunteerCount < 3 ? "发起投票补足值班名额" : "确定自愿值班名单"}</button>
+           <button onclick="togglePlayerVolunteer()" style="margin-top:6px">${round4State.playerVolunteer ? "取消我的自愿" : "我自愿值班，争取信任"}</button>`;
+      }
+    }
+
+    async function togglePlayerVolunteer() {
+      round4State.playerVolunteer = !round4State.playerVolunteer;
+      refreshRound4DutyPolicy();
+      try { await saveGameProgress(); }
+      catch (e) { toast(`值班进度未同步：${e.message}`, true); }
+    }
+
+    async function sendRound4GroupMessage() {
+      const input = $("round4-group-input");
+      const message = input && input.value.trim();
+      if (!message) return;
+      input.value = "";
+      round4State.groupMessages.push({ speaker: "玩家", content: message });
+      renderRound4GroupMessages();
+      const aliveNpcIds = latestCharacters.filter(c => c.alive && c.id !== "player").map(c => c.id);
+      const context = round4State.groupMessages.slice(-6).map(m => `${m.speaker}: ${m.content}`).join("\n");
+      const replies = await Promise.all(aliveNpcIds.map(async npcId => {
+        try {
+          const result = await request("/chat/talk", {
+            npc_id: npcId,
+            message: `你正在一个公开群聊中。最近讨论如下：\n${context}\n请以你的角色身份回应玩家，并说明你是否愿意值班。`,
+            game_instance_id: gameInstanceId,
+          });
+          return { speaker: result.npc_name || names[npcId] || npcId, content: result.reply || "暂时没有回应。" };
+        } catch (_) {
+          return { speaker: names[npcId] || npcId, content: "暂时没有回应。" };
+        }
+      }));
+      round4State.groupMessages.push(...replies);
+      const volunteerPattern = /(愿意|自愿|我来|我可以|我守|报名).{0,12}(值班|守夜)|(值班|守夜).{0,12}(愿意|自愿|我来|我可以|报名)/;
+      for (let i = 0; i < replies.length; i += 1) {
+        const npcId = aliveNpcIds[i];
+        if (volunteerPattern.test(replies[i].content) && !round4State.volunteers.includes(npcId)) {
+          round4State.volunteers.push(npcId);
+        }
+      }
+      renderRound4GroupMessages();
+      refreshRound4DutyPolicy();
+      try { await saveGameProgress(); }
+      catch (e) { toast(`群聊进度未同步：${e.message}`, true); }
+    }
+
+    function getChatState(npcId) {
+      if (!chatStateByNpc[npcId]) {
+        chatStateByNpc[npcId] = { messages: [], loaded: false, loadingHistory: false, pending: null, error: "", draft: "" };
+      }
+      return chatStateByNpc[npcId];
+    }
+    function renderChatMessage(message) {
+      if (message.kind === "system") return `<div class="chat-msg system">${escHtml(message.content)}</div>`;
+      const inner = message.inner_thought ? `<span class="inner-thought">${escHtml(message.inner_thought)}</span>` : "";
+      return `<div class="chat-msg ${message.kind}"><span class="sender">${escHtml(message.sender)}</span>${escHtml(message.content)}${inner}</div>`;
+    }
+    function renderChatForNpc(npcId) {
+      if (chatNpcId !== npcId) return;
+      const chat = getChatState(npcId);
+      const npcName = names[npcId] || npcId;
+      $("chat-title").textContent = `与 ${npcName} 交谈`;
+      let html = chat.messages.map(renderChatMessage).join("");
+      if (!html && chat.loadingHistory) html = `<div class="chat-msg system">正在加载与${escHtml(npcName)}的历史对话……</div>`;
+      if (!html) html = `<div class="chat-msg system">你走向${escHtml(npcName)}，尝试搭话……</div>`;
+      if (chat.pending) html += `<div class="chat-msg npc"><span class="sender">${escHtml(chat.pending.npcName)}</span><em>输入中……</em></div>`;
+      if (chat.error) html += `<div class="chat-msg system">${escHtml(chat.error)}</div>`;
+      $("chat-messages").innerHTML = html;
+      $("chat-input-text").value = chat.draft;
+      $("chat-send-btn").disabled = Boolean(chat.pending);
+      scrollChat();
+      // 每次 render 都尝试刷新预设面板（day/round 变化时能自动收/展）
+      renderPresetQuestions();
+    }
+    async function loadChatHistoryForNpc(npcId, epoch) {
+      const chat = getChatState(npcId);
+      if (chat.loaded || chat.loadingHistory) return;
+      chat.loadingHistory = true;
+      renderChatForNpc(npcId);
+      try {
+        const data = await call(`/chat/history?npc_id=${encodeURIComponent(npcId)}&kind=player_npc&limit=200`);
+        if (epoch !== chatGameEpoch || chat.loaded) return;
+        chat.messages = (data.history || []).flatMap(entry => [
+          { kind: "system", content: `第 ${entry.day} 天` },
+          { kind: "me", sender: "你", content: entry.player_message || "" },
+          { kind: "npc", sender: entry.npc_name || names[npcId] || npcId, content: entry.npc_reply || "" },
+        ]);
+        chat.loaded = true;
+      } catch (error) {
+        if (epoch === chatGameEpoch) chat.error = `历史加载失败：${error.message}`;
+      } finally {
+        if (epoch === chatGameEpoch) {
+          chat.loadingHistory = false;
+          renderChatForNpc(npcId);
+        }
+      }
+    }
+    async function openChat(npcId) {
+      if (chatNpcId && chatNpcId !== npcId) getChatState(chatNpcId).draft = $("chat-input-text").value;
+      chatNpcId = npcId;
+      chatNpcName = names[npcId] || npcId;
+      $("chat-overlay").classList.add("open");
+      renderChatForNpc(npcId);
+      const epoch = chatGameEpoch;
+      await loadChatHistoryForNpc(npcId, epoch);
+      if (chatNpcId === npcId && epoch === chatGameEpoch) {
+        $("chat-input-text").focus();
+        renderPresetQuestions();
+      }
+      renderCharacters();
+    }
+    function closeChat() {
+      if (chatNpcId) getChatState(chatNpcId).draft = $("chat-input-text").value;
+      $("chat-overlay").classList.remove("open");
+      $("preset-questions").style.display = "none";
+      chatNpcId = null;
+      chatNpcName = "";
+      renderCharacters();
+    }
+    async function sendMessage() {
+      const targetNpcId = chatNpcId;
+      if (!targetNpcId || !gameInstanceId) return false;
+      const chat = getChatState(targetNpcId);
+      const message = $("chat-input-text").value.trim();
+      if (!message || chat.pending) return false;
+      const context = {
+        npcId: targetNpcId,
+        npcName: names[targetNpcId] || targetNpcId,
+        message,
+        epoch: chatGameEpoch,
+        gameInstanceId,
+        requestId: ++chatRequestSequence,
+        controller: new AbortController(),
+      };
+      chat.draft = "";
+      chat.error = "";
+      chat.messages.push({ kind: "me", sender: "你", content: message });
+      chat.pending = context;
+      renderChatForNpc(targetNpcId);
+      try {
+        const result = await request("/chat/talk", {
+          npc_id: context.npcId,
+          message: context.message,
+          game_instance_id: context.gameInstanceId,
+        }, { signal: context.controller.signal, timeoutMs: 30000 });
+        if (context.epoch !== chatGameEpoch || context.gameInstanceId !== gameInstanceId) return false;
+        chat.messages.push({ kind: "npc", sender: context.npcName, content: result.reply, inner_thought: result.inner_thought || "" });
+        chat.loaded = true;
+        if (result.progress) applyAuthoritativeRound1Progress(result.progress);
+        return true;
+      } catch (error) {
+        if (context.epoch === chatGameEpoch && !context.controller.signal.aborted) {
+          chat.error = `对话失败：${error.message}`;
+          toast(chat.error, true);
+        }
+        return false;
+      } finally {
+        if (chat.pending?.requestId === context.requestId) chat.pending = null;
+        if (context.epoch === chatGameEpoch) renderChatForNpc(context.npcId);
+      }
+    }
+
+    function scrollChat() {
+      $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
+    }
+
+    function escHtml(s) { return String(s).replace(/[&<>'"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", "\"": "&quot;" }[c])); }
+
+    // ═══════════════════  聊天记录（历史）  ═══════════════════
+    function openHistory() {
+      // populate NPC + day filters
+      const npcSel = $("history-npc");
+      npcSel.innerHTML = '<option value="">全部</option>';
+      Object.entries(names).forEach(([id, nm]) => {
+        if (id === 'player') return;
+        const o = document.createElement("option");
+        o.value = id; o.textContent = nm;
+        npcSel.appendChild(o);
+      });
+      const daySel = $("history-day");
+      daySel.innerHTML = '<option value="">全部</option>';
+      const today = parseInt($("day-label").textContent) || 1;
+      for (let d = 1; d <= Math.max(today, 5); d++) {
+        const o = document.createElement("option");
+        o.value = d; o.textContent = `第 ${d} 天`;
+        daySel.appendChild(o);
+      }
+      $("history-overlay").classList.add("open");
+      loadHistory();
+    }
+
+    function closeHistory() { $("history-overlay").classList.remove("open"); }
+
+    async function loadHistory() {
+      const kind = $("history-kind").value;
+      const npcId = $("history-npc").value;
+      const day = $("history-day").value;
+      const list = $("history-list");
+      list.innerHTML = `<div class="history-empty">加载中……</div>`;
+      const params = new URLSearchParams();
+      if (kind) params.set("kind", kind);
+      if (npcId) params.set("npc_id", npcId);
+      if (day) params.set("day", day);
+      params.set("limit", "300");
+      try {
+        const data = await call(`/chat/history?${params.toString()}`);
+        const items = (data && data.history) || [];
+        $("history-count").textContent = `共 ${items.length} 条`;
+        if (!items.length) {
+          list.innerHTML = `<div class="history-empty">还没有对话记录。<br>在回合1和NPC聊天，或在回合2触发NPC间对话后，记录会自动出现。</div>`;
+          return;
+        }
+        list.innerHTML = items.map(renderHistoryEntry).join("");
+        list.scrollTop = list.scrollHeight;
+      } catch (e) {
+        list.innerHTML = `<div class="history-empty">加载失败：${escHtml(e.message)}</div>`;
+      }
+    }
+
+    function renderHistoryEntry(e) {
+      const locName = labels[e.location_id] || e.location_id || "";
+      const time = e.timestamp ? new Date(e.timestamp * 1000).toLocaleTimeString('zh-CN', {hour12:false}) : "";
+      const meta = `第 ${e.day} 天 · ${locName} · ${time} · <b>${escHtml(e.npc_name || "")}</b>`;
+      let body = "";
+      if (e.kind === "player_npc") {
+        body = `
+          <div class="line"><span class="who">你：</span>${escHtml(e.player_message || "")}</div>
+          <div class="line"><span class="who">${escHtml(e.npc_name || "")}：</span>${escHtml(e.npc_reply || "")}</div>
+        `;
+      } else {
+        body = (e.messages || []).map(m =>
+          `<div class="line"><span class="who">${escHtml(m.speaker || "")}：</span>${escHtml(m.content || "")}</div>`
+        ).join("");
+        if (e.fallback) body += `<div class="line" style="color:#a67c1f;font-size:11px;">⚠ LLM未返回，使用兜底文本</div>`;
+      }
+      return `<div class="history-entry ${e.kind}"><div class="meta">${meta}</div>${body}</div>`;
+    }
+
+    // ═══════════════════  NPC对话  ═══════════════════
+    async function triggerNpcDialogue(npcId) {
+      if (currentRound !== 2) return;
+      await ensureRound2ConversationsLoaded();
+      const group = round2ConversationState.groups.find(item => (item.participants || []).includes(npcId));
+      if (!group) {
+        $("character-detail").textContent = `${names[npcId] || npcId} 暂时还没有加入已生成的对话组。`;
+        renderRound2ConversationPanel();
+        return;
+      }
+      $("character-detail").textContent = `${names[npcId] || npcId} 所在对话组：${round2GroupTitle(group)}。请在下方选择是否偷听这一组。`;
+      renderRound2ConversationPanel();
+    }
+
+    async function viewAllNpcDialogues() {
+      await ensureRound2ConversationsLoaded();
+      renderRound2ConversationPanel();
+    }
+
+    function resetRound2ConversationState(day = currentDay) {
+      Object.assign(round2ConversationState, {
+        day,
+        started: false,
+        complete: false,
+        groups: [],
+        overheardGroupId: null,
+        overheardGroupIds: [],
+        maxOverhears: 2,
+        loading: false,
+        error: "",
+      });
+    }
+
+    function applyRound2ConversationData(data) {
+      round2ConversationState.day = Number.isInteger(data.day) ? data.day : currentDay;
+      round2ConversationState.started = Boolean(data.started);
+      round2ConversationState.complete = Boolean(data.complete);
+      round2ConversationState.groups = Array.isArray(data.groups) ? data.groups : [];
+      round2ConversationState.overheardGroupId = data.overheard_group_id || null;
+      round2ConversationState.overheardGroupIds = Array.isArray(data.overheard_group_ids) ? data.overheard_group_ids : (data.overheard_group_id ? [data.overheard_group_id] : []);
+      round2ConversationState.maxOverhears = Number.isInteger(data.max_overhears) ? data.max_overhears : 2;
+      round2ConversationState.error = "";
+      updateNextRoundButtonState();
+    }
+
+    function round2GroupTitle(group) {
+      const participantNames = group.participant_names || {};
+      return (group.participants || [])
+        .map(id => participantNames[id] || names[id] || id)
+        .join("、");
+    }
+
+    function renderRound2ConversationPanel() {
+      if (currentRound !== 2) return;
+      $("npc-dialogue-viewer").style.display = "block";
+      const groups = round2ConversationState.groups || [];
+      const skipBar = round2ConversationState.complete
+        ? ""
+        : `<div style="margin-bottom:8px;padding:8px;background:#fff3cd;border:1px solid #ffe08a;border-radius:6px;font-size:12px;color:#7a5b00;display:flex;justify-content:space-between;align-items:center">
+             <span>已生成 ${groups.length} / 8 组对话。LLM 卡住或懒得等？可跳过本回合。</span>
+             <button onclick="doRound2ForceSkip()" style="background:#d9534f;color:#fff;border:none;padding:5px 10px;border-radius:4px">强制跳过</button>
+           </div>`;
+      if (round2ConversationState.loading && !groups.length) {
+        $("npc-dialogue-content").innerHTML = skipBar + "<p class='muted'>暂无对话，NPC 正在寻找队友……</p>";
+        return;
+      }
+      if (round2ConversationState.error) {
+        $("npc-dialogue-content").innerHTML = skipBar + `<p class='muted'>${escHtml(round2ConversationState.error)}</p>`;
+        return;
+      }
+      if (!groups.length) {
+        $("npc-dialogue-content").innerHTML = skipBar + "<p class='muted'>暂无对话。</p>";
+        return;
+      }
+      $("npc-dialogue-content").innerHTML = skipBar + groups.map(group => {
+        const title = escHtml(round2GroupTitle(group));
+        const badge = group.forced ? "强制成队" : (group.accepted ? "达成组队" : "未谈成");
+        const heardIds = round2ConversationState.overheardGroupIds || [];
+        const canHear = true;  // 偷听已改为不限次数
+        const overhearStatus = `已偷听 ${heardIds.length} 组`;
+        const button = group.overheard
+          ? "<span class='muted'>已偷听</span>"
+          : `<button class="round2-overhear-btn" data-group-id="${escAttr(group.id)}" ${canHear ? "" : "disabled"}>偷听这组</button>`;
+        const messages = group.overheard
+          ? (group.messages || []).map(m => `<div class="msg"><span class="who">${escHtml(m.speaker || "?")}：</span>${escHtml(m.content || "")}</div>`).join("")
+          : "<p class='muted'>内容不可见。只有本回合偷听过的 NPC 私聊会进入聊天记录。</p>";
+        return `
+          <div style="margin:10px 0;padding:10px;background:#fff;border-radius:6px;border:1px solid #dce8df">
+            <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+              <strong>${title}</strong>
+              <span class="muted">${badge} · ${overhearStatus}</span>
+            </div>
+            <div style="margin:8px 0">${button}</div>
+            ${messages}
+          </div>
+        `;
+      }).join("");
+      document.querySelectorAll(".round2-overhear-btn").forEach(button => {
+        button.onclick = () => overhearRound2Group(button.dataset.groupId || "");
+      });
+    }
+
+    async function loadRound2ConversationStatus() {
+      const data = await call("/round2/conversations");
+      applyRound2ConversationData(data);
+      renderRound2ConversationPanel();
+    }
+
+    async function doRound2ForceSkip() {
+      if (!confirm("确定强制跳过第二回合？此后 NPC 不再自行对话，可直接进入第三回合。")) return;
+      try {
+        const data = await request("/round2/skip", {});
+        applyRound2ConversationData(data);
+        renderRound2ConversationPanel();
+        updateNextRoundButtonState();
+        toast("⚠️ 已强制跳过第二回合", true);
+      } catch (e) {
+        toast(`跳过失败：${e.message}`, true);
+      }
+    }
+
+    async function startRound2Conversations() {
+      if (round2ConversationState.loading || round2ConversationState.complete) return;
+      round2ConversationState.loading = true;
+      round2ConversationState.error = "";
+      renderRound2ConversationPanel();
+      try {
+        do {
+          const data = await request("/round2/conversations", {}, { timeoutMs: 30000 });
+          applyRound2ConversationData(data);
+          renderRound2ConversationPanel();
+          updateNextRoundButtonState();
+          if (!round2ConversationState.complete) {
+            await new Promise(resolve => setTimeout(resolve, 250));
+          }
+        } while (currentRound === 2 && !round2ConversationState.complete);
+      } catch (e) {
+        round2ConversationState.error = `对话加载失败：${e.message}`;
+      } finally {
+        round2ConversationState.loading = false;
+        renderRound2ConversationPanel();
+        updateNextRoundButtonState();
+      }
+    }
+
+    async function ensureRound2ConversationsLoaded() {
+      if (!round2ConversationState.started && !round2ConversationState.loading) {
+        await startRound2Conversations();
+      } else {
+        await loadRound2ConversationStatus();
+      }
+    }
+
+    async function overhearRound2Group(groupId) {
+      try {
+        const data = await request("/round2/overhear", { group_id: groupId });
+        applyRound2ConversationData(data);
+        const group = round2ConversationState.groups.find(item => item.id === round2ConversationState.overheardGroupId);
+        if (group) $("character-detail").textContent = `你偷听了 ${round2GroupTitle(group)} 的对话。`;
+      } catch (e) {
+        toast(`偷听失败：${e.message}`, true);
+      }
+      renderRound2ConversationPanel();
+      updateNextRoundButtonState();
+    }
+
+    // ═══════════════════  搜集  ═══════════════════
+    async function doGather(choice) {
+      let target = null;
+      // 优先使用玩家所在队里第一个 NPC 队友
+      if (round3State && round3State.teams) {
+        const playerTeam = round3State.teams.find(t => t.members.includes("player"));
+        if (playerTeam) {
+          target = playerTeam.members.find(m => m !== "player") || null;
+        }
+      }
+      if (!target) {
+        return alert("请先在群聊里成功组队后再搜集");
+      }
+      if (round3State.gather_completed) {
+        return alert("本回合已经完成过搜集，合作和背叛合计只能选择一次。");
+      }
+      try {
+        const r = await request("/gather/start", { target_id: target, choice });
+        const s = r.summary;
+        round3State.gather_completed = true;
+        round3State.gather_summary = s || null;
+        if (s) {
+          const zh = { cooperate: "合作", betray: "背叛" };
+          const fmt = d => `食物${d.food>=0?"+":""}${d.food}·水${d.water>=0?"+":""}${d.water}`;
+          alert(
+            `【搜集结果】\n` +
+            `你选：${zh[s.player_choice]}   队友(${s.teammate.name})选：${zh[s.npc_choice]}\n\n` +
+            `你   ${fmt(s.player.delta)}   ➜ 现在食物 ${s.player.after.food} · 水 ${s.player.after.water}\n` +
+            `${s.teammate.name}   ${fmt(s.teammate.delta)}   ➜ 现在食物 ${s.teammate.after.food} · 水 ${s.teammate.after.water}`
+          );
+        } else {
+          const settle = (r.results || []).filter(x => x.event?.event_type === "team_result");
+          alert(`搜集结算：${settle.length} 人获得结果。`);
+        }
+      } catch (e) { alert("搜集失败：" + e.message); }
+      refresh();
+    }
+
+    // ═══════════════════  Round 3 群聊  ═══════════════════
+    let round3State = { messages: [], teams: [], pending_invites: [], all_agents: [], player_in_team: false, complete: false, chat_msg_count: 0, chat_msg_limit: 20, force_finalized: false, skipped: [], skipped_names: [], gather_completed: false, gather_summary: null };
+    let round3PollTimer = null;
+    function startRound3Polling() {
+      stopRound3Polling();
+      pollRound3();
+      round3PollTimer = setInterval(pollRound3, 3000);
+    }
+    function stopRound3Polling() {
+      if (round3PollTimer) { clearInterval(round3PollTimer); round3PollTimer = null; }
+      const host = $("round3-invite-popups");
+      if (host) host.innerHTML = "";
+    }
+    async function pollRound3() {
+      if (currentRound !== 3) { stopRound3Polling(); return; }
+      try {
+        const r = await fetch(API + "/round3/group_chat");
+        const data = await r.json();
+        if (data && data.ok) {
+          round3State = data;
+          renderRound3Panel();
+          renderRound3InvitePopups();
+          if (data.complete) {
+            stopRound3Polling();
+            updateNextRoundButtonState();
+          }
+        }
+      } catch (e) { /* ignore transient errors */ }
+    }
+    function renderRound3Panel() {
+      const status = $("round3-status");
+      if (!status) return;
+      const msgCount = round3State.chat_msg_count || 0;
+      const msgLimit = round3State.chat_msg_limit || 20;
+      const skippedNames = round3State.skipped_names || [];
+      const skippedTxt = skippedNames.length ? `｜⚠️ 跳过搜集：${skippedNames.join("、")}` : "";
+      const forcedTxt = round3State.force_finalized ? "｜🔔 已达上限，强制收尾中" : `｜💬 ${msgCount}/${msgLimit}`;
+      status.textContent = (round3State.complete
+        ? "所有幸存者已定队，可以进入下一回合"
+        : `${round3State.teams.length} 支队伍已成立`) + forcedTxt + skippedTxt;
+      const teamsDiv = $("round3-teams");
+      if (teamsDiv) {
+        const teamHtml = round3State.teams.map(t => {
+          const names_ = t.members.map(m => (names[m] || (m === "player" ? "你" : m))).join("、");
+          return `<span style="display:inline-block;background:#2b3a2f;padding:2px 6px;border-radius:4px;margin:2px">${t.team_id}: ${names_}</span>`;
+        }).join("");
+        const skippedSet = new Set(round3State.skipped || []);
+        const freeAgents = round3State.all_agents.filter(a => !a.in_team && !skippedSet.has(a.id));
+        const freeHtml = freeAgents.length
+          ? `<div style="margin-top:4px">待组队: ${freeAgents.map(a => a.name).join("、")}</div>`
+          : "";
+        const skipHtml = skippedNames.length
+          ? `<div style="margin-top:4px;color:#c99">跳过搜集: ${skippedNames.join("、")}</div>`
+          : "";
+        teamsDiv.innerHTML = teamHtml + freeHtml + skipHtml;
+      }
+      const playerTeamObj = (round3State.teams || []).find(t => t.members.includes("player"));
+      const playerTeamId = playerTeamObj ? playerTeamObj.team_id : null;
+      const msgsDiv = $("round3-messages");
+      if (msgsDiv) {
+        const globalMsgs = round3State.messages.filter(m => !m.team_id);
+        msgsDiv.innerHTML = globalMsgs.map(m => renderRound3Message(m)).join("");
+        msgsDiv.scrollTop = msgsDiv.scrollHeight;
+      }
+      const teamBox = $("round3-team-chat-box");
+      if (teamBox) {
+        if (playerTeamId) {
+          teamBox.style.display = "block";
+          const teamMates = playerTeamObj.members.filter(m => m !== "player").map(m => names[m] || m).join("、");
+          $("round3-team-name").textContent = `${playerTeamId}｜队友：${teamMates}`;
+          const teamMsgs = round3State.messages.filter(m => m.team_id === playerTeamId);
+          const teamDiv = $("round3-team-messages");
+          teamDiv.innerHTML = teamMsgs.length
+            ? teamMsgs.map(m => renderRound3Message(m)).join("")
+            : `<div style="color:#a9c5b3;font-size:12px;text-align:center;padding:8px">刚组好队，说一句让队友放心的话吧。</div>`;
+          teamDiv.scrollTop = teamDiv.scrollHeight;
+        } else {
+          teamBox.style.display = "none";
+        }
+      }
+      const gatherHint = $("round3-gather-hint");
+      const btnCoop = $("btn-gather-coop");
+      const btnBet = $("btn-gather-betray");
+      if (gatherHint && btnCoop && btnBet) {
+        const allDone = !!round3State.complete;
+        const playerSkipped = (round3State.skipped || []).includes("player");
+        if (round3State.gather_completed) {
+          gatherHint.textContent = "本回合你已经完成过一次搜集。合作搜集和背叛搜集合计只能选择一次。";
+          btnCoop.disabled = true;
+          btnBet.disabled = true;
+        } else if (playerSkipped) {
+          gatherHint.textContent = "你未能加入任何队伍，本回合跳过搜集，无资源产出。";
+          btnCoop.disabled = true;
+          btnBet.disabled = true;
+        } else if (!round3State.player_in_team) {
+          gatherHint.textContent = "你尚未加入队伍，先在群聊里组队。";
+          btnCoop.disabled = true;
+          btnBet.disabled = true;
+        } else if (!allDone) {
+          const freeList = round3State.all_agents
+            .filter(a => !a.in_team && !(round3State.skipped || []).includes(a.id));
+          const freeAgents = freeList.map(a => a.name).join("、");
+          gatherHint.innerHTML =
+            `还有未组队的幸存者：${escHtml(freeAgents)}。全员定队后才能开始搜集。` +
+            (freeList.length && round3State.player_in_team && !round3State.force_finalized
+              ? ` <button onclick="doRound3ForceStartGather()" class="danger" style="margin-left:6px;font-size:12px;padding:3px 8px">⚡ 直接开始搜集（未组队者无收益）</button>`
+              : "");
+          btnCoop.disabled = true;
+          btnBet.disabled = true;
+        } else {
+          const team = round3State.teams.find(t => t.members.includes("player"));
+          const teammates = (team ? team.members.filter(m => m !== "player") : []).map(m => names[m] || m).join("、");
+          gatherHint.textContent = `所有幸存者已定队。你的队伍 ${team ? team.team_id : ""}（队友：${teammates}）可开始搜集。`;
+          btnCoop.disabled = false;
+          btnBet.disabled = false;
+        }
+      }
+    }
+    // ── 玩家收到邀请弹窗（可能同时多条，堆叠显示） ──
+    function renderRound3InvitePopups() {
+      let host = $("round3-invite-popups");
+      if (!host) {
+        host = document.createElement("div");
+        host.id = "round3-invite-popups";
+        host.style.cssText = "position:fixed;top:80px;right:20px;z-index:250;display:flex;flex-direction:column;gap:8px;max-width:320px;pointer-events:none";
+        document.body.appendChild(host);
+      }
+      const pendingForPlayer = (round3State.pending_invites || []).filter(inv =>
+        inv.status === "pending" &&
+        inv.invitees.includes("player") &&
+        !(inv.accepted || []).includes("player") &&
+        !(inv.declined || []).includes("player")
+      );
+      if (!pendingForPlayer.length) { host.innerHTML = ""; return; }
+      host.innerHTML = pendingForPlayer.map(inv => {
+        const inviter = inv.inviter_name || inv.inviter;
+        const others = (inv.invitee_names || []).filter(n => n !== (names.player || "石仁磊") && n !== "你");
+        const otherTxt = others.length ? `（同时邀请：${others.join("、")}）` : "";
+        return `
+          <div style="pointer-events:auto;background:#fff;border:2px solid #174a35;border-radius:10px;padding:10px 12px;box-shadow:0 6px 18px rgba(0,0,0,.25);font-size:13px;color:#20342b">
+            <div style="font-weight:700;color:#174a35;margin-bottom:4px">📩 组队邀请</div>
+            <div style="margin-bottom:8px"><strong>${escHtml(inviter)}</strong> 邀请你组队（${inv.size} 人）${escHtml(otherTxt)}</div>
+            <div style="display:flex;gap:6px;justify-content:flex-end">
+              <button onclick="doRound3Respond('${inv.invite_id}',true)" style="background:#174a35;color:#fff;border:none;padding:5px 12px;border-radius:5px">接受</button>
+              <button onclick="doRound3Respond('${inv.invite_id}',false)" style="background:#d9534f;color:#fff;border:none;padding:5px 12px;border-radius:5px">拒绝</button>
+            </div>
+          </div>`;
+      }).join("");
+    }
+    function renderRound3Message(m) {
+      const isPlayer = m.sender_id === "player";
+      const isSystem = m.kind === "system";
+      const align = isSystem ? "center" : (isPlayer ? "flex-end" : "flex-start");
+      const bg = isSystem ? "#2b3a2f" : (isPlayer ? "#95ec69" : "#1e2823");
+      const fg = isSystem ? "#a9c5b3" : (isPlayer ? "#0b1f0f" : "#e9f1ec");
+      let extra = "";
+      if (m.kind === "invite" && m.invite_id) {
+        const inv = round3State.pending_invites.find(p => p.invite_id === m.invite_id);
+        if (inv && inv.status === "pending" && inv.invitees.includes("player") && !inv.accepted.includes("player") && !inv.declined.includes("player")) {
+          extra = `<div style="margin-top:4px"><button onclick="doRound3Respond('${inv.invite_id}',true)">接受</button> <button class="danger" onclick="doRound3Respond('${inv.invite_id}',false)" style="margin-left:4px">拒绝</button></div>`;
+        } else if (inv) {
+          extra = `<div style="margin-top:4px;font-size:11px;color:#a9c5b3">状态：${inv.status}</div>`;
+        }
+      }
+      const name = m.sender_name || m.sender_id;
+      const nameLine = isSystem ? "" : `<div style="font-size:11px;color:#a9c5b3;margin-bottom:2px">${name}</div>`;
+      const inner = (!isPlayer && m.inner_thought) ? `<span class="inner-thought">${escapeHtml(m.inner_thought)}</span>` : "";
+      return `<div style="display:flex;justify-content:${align}"><div style="max-width:75%;padding:6px 8px;border-radius:6px;background:${bg};color:${fg}">${nameLine}<div>${escapeHtml(m.content)}</div>${inner}${extra}</div></div>`;
+    }
+    function escapeHtml(s) { return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
+    async function doRound3Send() {
+      const input = $("round3-input"); if (!input) return;
+      const content = input.value.trim(); if (!content) return;
+      input.value = "";
+      try {
+        const r = await request("/round3/group_chat/send", { content });
+        round3State = r; renderRound3Panel();
+      } catch (e) { toast("发送失败: " + e.message, true); }
+    }
+    async function doRound3TeamSend() {
+      const input = $("round3-team-input"); if (!input) return;
+      const content = input.value.trim(); if (!content) return;
+      const team = (round3State.teams || []).find(t => t.members.includes("player"));
+      if (!team) { toast("你还没加入队伍", true); return; }
+      input.value = "";
+      try {
+        const r = await request("/round3/group_chat/send", { content, team_id: team.team_id });
+        round3State = r; renderRound3Panel();
+      } catch (e) { toast("队内发送失败: " + e.message, true); }
+    }
+    function openRound3InviteDialog() {
+      const free = round3State.all_agents.filter(a => !a.in_team && a.id !== "player");
+      if (!free.length) return alert("目前没有可邀请的自由 NPC");
+      const names_ = free.map((a, i) => `${i + 1}. ${a.name}`).join("\n");
+      const raw = prompt(`选择要邀请的 NPC（用逗号分隔序号，1-2 个）：\n${names_}`);
+      if (!raw) return;
+      const idxs = raw.split(",").map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n) && n >= 1 && n <= free.length);
+      if (!idxs.length || idxs.length > 2) return alert("请选择 1-2 个 NPC");
+      const invitees = idxs.map(i => free[i - 1].id);
+      const size = invitees.length + 1;
+      request("/round3/invite", { invitees, size }).then(r => {
+        round3State = r; renderRound3Panel();
+      }).catch(e => alert("邀请失败: " + e.message));
+    }
+    async function doRound3Respond(inviteId, accept) {
+      try {
+        const r = await request("/round3/invite/respond", { invite_id: inviteId, agent_id: "player", accept });
+        round3State = r; renderRound3Panel();
+      } catch (e) { alert("响应失败: " + e.message); }
+    }
+
+    async function doRound3ForceStartGather() {
+      if (!confirm("确定直接开始合作/背叛搜集？\n\n所有仍未组队的幸存者本回合无收益（跳过搜集）。")) return;
+      try {
+        const r = await request("/round3/force_start_gather", { game_instance_id: gameInstanceId });
+        round3State = r; renderRound3Panel();
+        toast("已强制开始搜集阶段");
+      } catch (e) { toast("强制开始失败: " + e.message, true); }
+    }
+    window.doRound3ForceStartGather = doRound3ForceStartGather;
+
+    async function doVote() {
+      const target = $("vote-target").value;
+      if (!target) return alert("选择流放目标");
+      try {
+        await request("/actions", { agent_id: "player", action: "vote_exile", target_id: target, purpose: "vote", parameters: { round_id: "bonfire" } });
+        $("vote-count").textContent = `已投票流放 ${names[target]}`;
+      } catch (e) { alert("投票失败: " + e.message); }
+      refresh();
+    }
+
+    async function doAssignDuty() {
+      const alive = latestCharacters.filter(c => c.alive && c.id !== "player");
+      const picks = alive.slice(0, 3).map(c => c.id);
+      if (picks.length < 3) return alert("存活人数不足3人");
+      try {
+        await request("/actions", { agent_id: "player", action: "assign_duty", target_id: picks[0], purpose: "duty", parameters: { duty: "night_watch", shift: "night", duty_targets: picks } });
+        $("duty-status").textContent = `值班: ${picks.map(p => names[p] || p).join(", ")}`;
+      } catch (e) { alert("值班分配失败: " + e.message); }
+      refresh();
+    }
+
+    // ═══════════════════  回合推进  ═══════════════════
+    function toggleDutyMember(input) {
+      const checked = [...document.querySelectorAll('input[name="duty-member"]:checked')];
+      if (checked.length > 3) {
+        input.checked = false;
+        toast("值班名单最多选择 3 人", true);
+      }
+    }
+
+    // 第四回合专用投票处理：本地锁定后端已接受的玩家票，防止重复提交。
+    async function doVote() {
+      syncRound4Day();
+      if (round4State.voted) {
+        toast("本回合已经投过票", true);
+        return;
+      }
+      const select = $("vote-target");
+      const target = select && select.value;
+      if (!target) {
+        toast("请选择流放目标", true);
+        return;
+      }
+      try {
+        await request("/actions", {
+          agent_id: "player",
+          action: "vote_exile",
+          target_id: target,
+          purpose: "bonfire vote",
+          parameters: { round_id: "bonfire" }
+        });
+        round4State.voted = true;
+        round4State.votedTarget = target;
+        renderRoundActions();
+        appendRound4GroupChat();
+        refreshRound4DutyPolicy();
+        await saveGameProgress();
+        toast(`已投票流放 ${names[target] || target}`);
+      } catch (e) {
+        toast("投票失败: " + e.message, true);
+      }
+    }
+
+    async function doAssignDuty() {
+      const checked = [...document.querySelectorAll('input[name="duty-member"]:checked')].map(input => input.value);
+      const volunteerCount = round4State.volunteers.length + (round4State.playerVolunteer ? 1 : 0);
+      const priority = volunteerCount <= 3 ? [
+        ...(round4State.playerVolunteer ? ["player"] : []),
+        ...round4State.volunteers,
+      ] : [];
+      const picks = [...new Set([...priority, ...checked])];
+      if (picks.length !== 3) {
+        toast("请恰好选择 3 名值班者", true);
+        return;
+      }
+      try {
+        await request("/actions", {
+          agent_id: "player",
+          action: "assign_duty",
+          target_id: picks[0],
+          purpose: "night watch assignment",
+          parameters: { duty: "night_watch", shift: "night", duty_targets: picks }
+        });
+        round4State.duty = picks;
+        renderRoundActions();
+        appendRound4GroupChat();
+        refreshRound4DutyPolicy();
+        await saveGameProgress();
+        toast(`值班名单已确定：${picks.map(id => names[id] || id).join("、")}`);
+      } catch (e) {
+        toast("值班分配失败: " + e.message, true);
+      }
+    }
+
+    async function submitRound4DutyVote() {
+      const select = $("round4-player-duty-vote");
+      if (!select || !select.value) {
+        toast("请选择 1 名候选人投票", true);
+        return;
+      }
+      round4State.playerDutyVote = select.value;
+      round4State.dutyVoteOpen = false;
+      round4State.groupMessages.push({ speaker: "玩家", content: `我投票让 ${names[select.value] || select.value} 补足值班名额。` });
+      renderRound4GroupMessages();
+      await saveGameProgress();
+      await finalizeRound4Duty();
+    }
+
+    async function finalizeRound4Duty() {
+      if (round4State.dutyReady) return;
+      if (round4State.dutyVoteRunning) return;
+      const currentVolunteerCount = round4State.volunteers.length + (round4State.playerVolunteer ? 1 : 0);
+      if (currentVolunteerCount < 3 && !round4State.playerDutyVote) {
+        round4State.dutyVoteOpen = true;
+        refreshRound4DutyPolicy();
+        return;
+      }
+      round4State.dutyVoteOpen = false;
+      round4State.dutyVoteRunning = true;
+      refreshRound4DutyPolicy();
+      const alive = latestCharacters.filter(c => c.alive).map(c => c.id);
+      const volunteers = [
+        ...(round4State.playerVolunteer ? ["player"] : []),
+        ...round4State.volunteers.filter(id => alive.includes(id)),
+      ];
+      if (volunteers.length >= 3) {
+        round4State.duty = volunteers.slice(0, 3);
+        round4State.dutyReady = true;
+        round4State.groupMessages.push({ speaker: "系统", content: `自愿者足够，值班名单确定为：${round4State.duty.map(id => names[id] || id).join("、")}` });
+      } else {
+        const candidates = alive.filter(id => !volunteers.includes(id));
+        const slots = 3 - volunteers.length;
+        if (!candidates.length) {
+          round4State.dutyVoteRunning = false;
+          refreshRound4DutyPolicy();
+          toast("没有足够的存活角色完成值班名单", true);
+          return;
+        }
+        const votes = {};
+        if (round4State.playerDutyVote && candidates.includes(round4State.playerDutyVote)) {
+          votes[round4State.playerDutyVote] = 1;
+        }
+        const voters = alive.filter(id => id !== "player");
+        await Promise.all(voters.map(async voterId => {
+          const options = candidates.map(id => `${id}(${names[id] || id})`).join(", ");
+          let target = null;
+          try {
+            const result = await requestWithTimeout("/chat/talk", {
+              npc_id: voterId,
+              message: `自愿值班人数不足，需要再选 ${slots} 人。候选人：${options}。请基于信任关系投票，并在回复最后严格写 [投票:候选人ID]。`,
+              game_instance_id: gameInstanceId,
+            }, 5000);
+            const raw = result.reply || "";
+            const marker = raw.match(/\[投票[:：]\s*([a-zA-Z0-9_]+)\]/);
+            if (marker && candidates.includes(marker[1])) target = marker[1];
+            if (!target) target = candidates.find(id => raw.includes(names[id])) || null;
+          } catch (_) {}
+          if (!target) target = candidates[voters.indexOf(voterId) % candidates.length];
+          votes[target] = (votes[target] || 0) + 1;
+        }));
+        const ranked = candidates.slice().sort((a, b) => (votes[b] || 0) - (votes[a] || 0));
+        const selected = ranked.slice(0, slots);
+        round4State.duty = [...volunteers, ...selected];
+        round4State.dutyVoteResults = votes;
+        round4State.dutyReady = true;
+        const voteText = Object.entries(votes).map(([id, count]) => `${names[id] || id} ${count}票`).join("、");
+        round4State.groupMessages.push({ speaker: "系统", content: `自愿者不足，群聊投票结果：${voteText}。补足值班：${selected.map(id => names[id] || id).join("、")}` });
+      }
+      round4State.dutyVoteRunning = false;
+      renderRoundActions();
+      appendRound4GroupChat();
+      refreshRound4DutyPolicy();
+      await saveGameProgress();
+    }
+
+    // 只有系统确定名单后才能执行，玩家不能直接指定值班对象。
+    async function doAssignDuty() {
+      if (!round4State.dutyReady || round4State.duty.length !== 3) {
+        toast("请先完成自愿报名或群聊投票", true);
+        return;
+      }
+      try {
+        await request("/actions", {
+          agent_id: "player",
+          action: "assign_duty",
+          target_id: round4State.duty[0],
+          purpose: "execute finalized duty list",
+          parameters: { duty: "night_watch", shift: "night", duty_targets: round4State.duty }
+        });
+        await saveGameProgress();
+        toast(`值班名单已执行：${round4State.duty.map(id => names[id] || id).join("、")}`);
+      } catch (e) {
+        toast("值班执行失败: " + e.message, true);
+      }
+    }
+
+    async function showRound4VoteResult() {
+      try {
+        const data = await call("/events?limit=50");
+        const events = data.events || [];
+        const result = [...events].reverse().find(event =>
+          event.event_type === "elimination" && event.payload?.cause === "exiled"
+        );
+        if (!result) {
+          alert("本回合没有有效投票，未淘汰任何人。");
+          return;
+        }
+        const tally = result.payload.vote_tally || {};
+        const lines = Object.entries(tally)
+          .sort((a, b) => b[1] - a[1])
+          .map(([id, count]) => `${names[id] || id}：${count} 票`)
+          .join("\n");
+        const tied = result.payload.tie_break ? "\n最高票平票，已随机抽取淘汰者。" : "";
+        alert(`第四回合投票结果：\n${lines}\n\n淘汰：${names[result.target_id] || result.target_id}${tied}`);
+      } catch (e) {
+        toast("投票结果加载失败: " + e.message, true);
+      }
+    }
+
+    $("force-skip-round").onclick = async () => {
+      if (currentRound >= 4) {
+        toast("第四回合请使用每日结算按钮", true);
+        return;
+      }
+      if (!confirm(`确定强制跳过第 ${currentRound} 回合？\n\n未完成的对话/组队将被中断，未组队者本回合无收益。`)) return;
+      const button = $("force-skip-round");
+      button.disabled = true;
+      try {
+        const confirmed = await request("/game/force_skip", { game_instance_id: gameInstanceId });
+        if (!confirmed.ok || !confirmed.progress) throw new Error(confirmed.error || "后端未确认强制跳过");
+        applyAuthoritativeFlow(confirmed.flow);
+        applyGameProgress(confirmed.progress, confirmed.flow);
+        toast("已强制跳过本回合");
+      } catch (e) {
+        try { await loadGameProgress(); } catch (_) {}
+        toast(`强制跳过失败：${e.message}`, true);
+      } finally {
+        button.disabled = false;
+        updateNextRoundButtonState();
+      }
+    };
+
+    $("next-round").onclick = async () => {
+      if (currentRound >= 4) {
+        return;
+      }
+      const button = $("next-round");
+      button.disabled = true;
+      try {
+        const confirmed = await request("/game/advance", { game_instance_id: gameInstanceId });
+        if (!confirmed.ok || !confirmed.progress) throw new Error(confirmed.error || "后端未确认回合推进");
+        applyAuthoritativeFlow(confirmed.flow);
+        applyGameProgress(confirmed.progress, confirmed.flow);
+      } catch (e) {
+        try { await loadGameProgress(); }
+        catch (_) {}
+        toast(`无法进入下一回合：${e.message}`, true);
+      } finally {
+        updateNextRoundButtonState();
+      }
+    };
+
+    async function settleDailyFromRound4() {
+      if (currentRound !== 4) {
+        toast("只有第四回合才能执行每日结算", true);
+        renderRoundActions();
+        return;
+      }
+      const button = $("daily-settlement-btn");
+      if (!button || button.disabled) return;
+      if (!confirm("确定执行每日结算？\n\n所有幸存者将消耗食物和饮水，值班者消耗翻倍。不足者将在结算中被淘汰。")) return;
+      button.disabled = true;
+      try {
+        await request("/settle/exile", {});
+        await showRound4VoteResult();
+        await request("/settle/daily", {});
+        alert("每日结算完成！日期推进一天。");
+        try { await saveGameProgress(); }
+        catch (e) { toast(`回合进度未同步：${e.message}`, true); }
+        await refresh();
+      } catch (e) {
+        toast(`每日结算失败：${e.message}`, true);
+      } finally {
+        const currentButton = $("daily-settlement-btn");
+        if (currentButton) currentButton.disabled = false;
+      }
+    }
+
+    // ═══════════════════  初始化  ═══════════════════
+    setRound(1);
+    retryConnection();
+    setInterval(() => refresh(), 5000);
+  </script>
+
+  <!-- 开发者模式弹层 -->
+  <div id="dev-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:400;overflow-y:auto;padding:20px">
+    <div style="max-width:1000px;margin:0 auto;background:#f5efe4;border-radius:12px;overflow:hidden;box-shadow:0 12px 40px rgba(0,0,0,.4)">
+      <div style="padding:14px 18px;background:#3a2b0f;color:#f0c674;display:flex;justify-content:space-between;align-items:center">
+        <strong>🛠 开发者模式 · 前端可视化编辑</strong>
+        <div>
+          <button onclick="saveDevConfig()" style="background:#f0c674;color:#3a2b0f;border:none;padding:6px 14px;border-radius:5px;font-weight:700;cursor:pointer">💾 保存</button>
+          <button onclick="closeDevMode()" style="background:transparent;color:#f0c674;border:1px solid #f0c674;padding:6px 12px;border-radius:5px;margin-left:6px;cursor:pointer">✕ 关闭</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:2px;background:#3a2b0f;padding:0 8px">
+        <button class="dev-tab active" data-tab="npc" onclick="switchDevTab('npc')" style="background:#f5efe4;color:#3a2b0f;border:none;padding:8px 14px;border-radius:6px 6px 0 0;cursor:pointer">👥 NPC 人物预设</button>
+        <button class="dev-tab" data-tab="player" onclick="switchDevTab('player')" style="background:#7a6440;color:#f5efe4;border:none;padding:8px 14px;border-radius:6px 6px 0 0;cursor:pointer">🧍 我(玩家)</button>
+        <button class="dev-tab" data-tab="preset" onclick="switchDevTab('preset')" style="background:#7a6440;color:#f5efe4;border:none;padding:8px 14px;border-radius:6px 6px 0 0;cursor:pointer">💬 预设问题</button>
+        <button class="dev-tab" data-tab="prompt" onclick="switchDevTab('prompt')" style="background:#7a6440;color:#f5efe4;border:none;padding:8px 14px;border-radius:6px 6px 0 0;cursor:pointer">🧠 Prompt 模板</button>
+        <button class="dev-tab" data-tab="resource" onclick="switchDevTab('resource')" style="background:#7a6440;color:#f5efe4;border:none;padding:8px 14px;border-radius:6px 6px 0 0;cursor:pointer">🎒 初始资源</button>
+        <button class="dev-tab" data-tab="llmlog" onclick="switchDevTab('llmlog')" style="background:#7a6440;color:#f5efe4;border:none;padding:8px 14px;border-radius:6px 6px 0 0;cursor:pointer">🔍 LLM 决策日志</button>
+        <button class="dev-tab" data-tab="env" onclick="switchDevTab('env')" style="background:#7a6440;color:#f5efe4;border:none;padding:8px 14px;border-radius:6px 6px 0 0;cursor:pointer">🔑 API 配置</button>
+      </div>
+      <div id="dev-body" style="padding:16px;color:#2a2418;font-size:13px;line-height:1.6">
+        <div id="dev-loading" style="text-align:center;padding:40px;color:#7a6440">加载配置中……</div>
+        <div id="dev-tab-npc" style="display:none"></div>
+        <div id="dev-tab-player" style="display:none"></div>
+        <div id="dev-tab-preset" style="display:none"></div>
+        <div id="dev-tab-prompt" style="display:none"></div>
+        <div id="dev-tab-resource" style="display:none"></div>
+        <div id="dev-tab-llmlog" style="display:none"></div>
+        <div id="dev-tab-env" style="display:none"></div>
+      </div>
+      <div style="padding:10px 18px;background:#efe5d1;color:#7a6440;font-size:11px;border-top:1px solid #d5c7a2">
+        💡 修改后点保存即可写入 <code>runtime/dev_overrides.json</code> 和 <code>game/world/npc_data.json</code>，无需重启后端。空 prompt 模板 = 使用内置默认。
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let devConfig = null;
+    async function openDevMode() {
+      $("dev-overlay").style.display = "block";
+      $("dev-loading").style.display = "block";
+      ["npc","preset","prompt","resource"].forEach(t => $("dev-tab-"+t).style.display="none");
+      try {
+        const r = await fetch(API + "/dev/config");
+        devConfig = await r.json();
+        if (!devConfig.ok) throw new Error("加载失败");
+        renderDevAllTabs();
+        $("dev-loading").style.display = "none";
+        switchDevTab("npc");
+      } catch (e) {
+        $("dev-loading").textContent = "加载失败：" + e.message;
+      }
+    }
+    function closeDevMode() { $("dev-overlay").style.display = "none"; }
+    function switchDevTab(tab) {
+      document.querySelectorAll(".dev-tab").forEach(b => {
+        const active = b.dataset.tab === tab;
+        b.style.background = active ? "#f5efe4" : "#7a6440";
+        b.style.color = active ? "#3a2b0f" : "#f5efe4";
+      });
+      ["npc","player","preset","prompt","resource","llmlog","env"].forEach(t => {
+        $("dev-tab-"+t).style.display = (t === tab ? "block" : "none");
+      });
+      if (tab === "llmlog") loadLlmLog();
+    }
+    function renderDevAllTabs() {
+      renderDevNpcTab();
+      renderDevPlayerTab();
+      renderDevPresetTab();
+      renderDevPromptTab();
+      renderDevResourceTab();
+      renderDevEnvTab();
+      renderDevLlmLogTab();
+    }
+    function devInputHtml(label, key, value, textarea) {
+      const val = value == null ? "" : String(value);
+      const control = textarea
+        ? `<textarea data-devkey="${key}" style="width:100%;min-height:60px;padding:6px;border:1px solid #d5c7a2;border-radius:4px;font-family:inherit;font-size:12px">${escHtml(val)}</textarea>`
+        : `<input type="text" data-devkey="${key}" value="${escHtml(val).replace(/"/g,"&quot;")}" style="width:100%;padding:6px;border:1px solid #d5c7a2;border-radius:4px;font-size:12px" />`;
+      return `<label style="display:block;margin-bottom:6px"><span style="display:block;color:#7a6440;font-size:11px;margin-bottom:2px">${escHtml(label)}</span>${control}</label>`;
+    }
+    function renderDevNpcTab() {
+      const list = (devConfig.npc_data && devConfig.npc_data.npc_list) || [];
+      const html = list.map((npc, idx) => {
+        const prefix = `npc.${idx}`;
+        const fullName = (npc.first_name || "") + (npc.last_name || "");
+        return `<div style="border:1px solid #d5c7a2;background:#fff;border-radius:8px;padding:12px;margin-bottom:12px">
+          <div style="font-weight:700;color:#3a2b0f;margin-bottom:6px">${escHtml(npc.id)} · ${escHtml(fullName)}</div>
+          <div style="display:grid;grid-template-columns:2fr 1fr 2fr;gap:8px">
+            ${devInputHtml("姓名 (name)", prefix+".name", fullName)}
+            ${devInputHtml("年龄 (age)", prefix+".age", npc.age)}
+            ${devInputHtml("身份 (role)", prefix+".role", npc.role)}
+          </div>
+          ${devInputHtml("天生性格 (innate)", prefix+".innate", npc.innate, true)}
+          ${devInputHtml("后天经历 (learned)", prefix+".learned", npc.learned, true)}
+          ${devInputHtml("当前心态 (currently)", prefix+".currently", npc.currently, true)}
+          ${devInputHtml("生活习惯 (lifestyle)", prefix+".lifestyle", npc.lifestyle, true)}
+          ${devInputHtml("背景故事 (backstory)", prefix+".backstory", npc.backstory, true)}
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+            ${devInputHtml("初始位置 (living_area)", prefix+".living_area", npc.living_area)}
+            ${devInputHtml("初始食物 (initial_food)", prefix+".initial_food", npc.initial_food)}
+            ${devInputHtml("初始水 (initial_water)", prefix+".initial_water", npc.initial_water)}
+          </div>
+        </div>`;
+      }).join("");
+      $("dev-tab-npc").innerHTML = html || "<div>未加载 npc_data</div>";
+    }
+    function renderDevPresetTab() {
+      const ov = devConfig.overrides || {};
+      const common = (ov.preset_world_common || []).join("\n");
+      const byNpc = ov.preset_world_by_npc || {};
+      const style = ov.preset_people_style || {};
+      let html = `<div style="margin-bottom:12px"><div style="color:#7a6440;font-size:12px;margin-bottom:4px">◆ 通用世界观问题（所有 NPC 都能问，每行一条；留空 = 使用前端内置默认）</div>
+        <textarea data-devkey="ov.preset_world_common" style="width:100%;min-height:100px;padding:6px;border:1px solid #d5c7a2;border-radius:4px;font-family:inherit;font-size:12px">${escHtml(common)}</textarea></div>`;
+      html += `<div style="font-weight:700;margin:12px 0 6px">按 NPC 的差异化问题（每行一条）</div>`;
+      const npcList = (devConfig.npc_data.npc_list || []);
+      npcList.forEach(npc => {
+        const arr = (byNpc[npc.id] || []).join("\n");
+        html += `<label style="display:block;margin-bottom:8px"><span style="display:block;color:#7a6440;font-size:11px;margin-bottom:2px">${escHtml(npc.id)} · ${escHtml(npc.first_name||"")}${escHtml(npc.last_name||"")}</span>
+          <textarea data-devkey="ov.preset_world_by_npc.${escHtml(npc.id)}" style="width:100%;min-height:60px;padding:6px;border:1px solid #d5c7a2;border-radius:4px;font-family:inherit;font-size:12px">${escHtml(arr)}</textarea></label>`;
+      });
+      html += `<div style="font-weight:700;margin:12px 0 6px">打听他人的措辞（{name} 会被替换为被打听者姓名）</div>`;
+      npcList.forEach(npc => {
+        const val = style[npc.id] || "";
+        html += devInputHtml(`${npc.id}`, "ov.preset_people_style."+npc.id, val);
+      });
+      $("dev-tab-preset").innerHTML = html;
+    }
+    function renderDevPromptTab() {
+      const ov = devConfig.overrides || {};
+      const def = devConfig.defaults || {};
+      const chat = ov.chat_prompt_template || def.chat_prompt_template || "";
+      const r2 = ov.round2_prompt_template || def.round2_prompt_template || "";
+      const r3 = ov.round3_team_prompt_template || def.round3_team_prompt_template || "";
+      const html = `
+        <p style="color:#7a6440;font-size:12px">下面显示的是 <b>当前实际使用</b> 的 system prompt（未修改时为内置默认，模板中 <code>{name}</code>、<code>{day}</code> 等花括号占位符会被后端替换成实际值）。清空则恢复内置默认。</p>
+        <div style="border-left:3px solid #f0c674;padding-left:8px;margin-bottom:12px">
+          <div style="color:#7a6440;font-size:11px;margin-bottom:2px">📜 玩家 ↔ NPC 聊天 (chat_prompt_template)</div>
+          <textarea data-devkey="ov.chat_prompt_template" style="width:100%;min-height:220px;padding:6px;border:1px solid #d5c7a2;border-radius:4px;font-family:monospace;font-size:12px">${escHtml(chat)}</textarea>
+        </div>
+        <div style="border-left:3px solid #f0c674;padding-left:8px;margin-bottom:12px">
+          <div style="color:#7a6440;font-size:11px;margin-bottom:2px">📜 Round 2 NPC↔NPC 组对话 (round2_prompt_template)</div>
+          <textarea data-devkey="ov.round2_prompt_template" style="width:100%;min-height:120px;padding:6px;border:1px solid #d5c7a2;border-radius:4px;font-family:monospace;font-size:12px">${escHtml(r2)}</textarea>
+        </div>
+        <div style="border-left:3px solid #f0c674;padding-left:8px;margin-bottom:12px">
+          <div style="color:#7a6440;font-size:11px;margin-bottom:2px">📜 Round 3 队内合作/背叛讨论 (round3_team_prompt_template)</div>
+          <textarea data-devkey="ov.round3_team_prompt_template" style="width:100%;min-height:120px;padding:6px;border:1px solid #d5c7a2;border-radius:4px;font-family:monospace;font-size:12px">${escHtml(r3)}</textarea>
+        </div>
+      `;
+      $("dev-tab-prompt").innerHTML = html;
+    }
+    function renderDevResourceTab() {
+      const ov = devConfig.overrides || {};
+      const html = `
+        <p style="color:#7a6440;font-size:12px">这些是初始生成时的资源范围（每人 food/water 随机取 min~max）。留空 = 用代码里默认。</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          ${devInputHtml("初始食物 min", "ov.init_food_min", ov.init_food_min)}
+          ${devInputHtml("初始食物 max", "ov.init_food_max", ov.init_food_max)}
+          ${devInputHtml("初始水 min", "ov.init_water_min", ov.init_water_min)}
+          ${devInputHtml("初始水 max", "ov.init_water_max", ov.init_water_max)}
+        </div>
+        <div style="margin-top:12px;padding:10px;background:#fff;border-left:3px solid #f0c674;font-size:12px;color:#7a6440">
+          单个 NPC 的固定初始食物/水在「NPC 人物预设」标签的 initial_food / initial_water 字段。
+        </div>
+      `;
+      $("dev-tab-resource").innerHTML = html;
+    }
+    function renderDevPlayerTab() {
+      const p = (devConfig.npc_data && devConfig.npc_data.player) || {};
+      const name = (p.first_name || "") + (p.last_name || "");
+      const html = `<div style="border:1px solid #d5c7a2;background:#fff;border-radius:8px;padding:12px">
+        <div style="font-weight:700;color:#3a2b0f;margin-bottom:6px">🧍 玩家（我）人物预设</div>
+        <p style="color:#7a6440;font-size:12px;margin-bottom:8px">这些字段会喂给 NPC 的 chat prompt，让 NPC 知道"我"是谁。玩家名默认石仁磊，可在此改。</p>
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px">
+          ${devInputHtml("姓名 (name)", "player.name", name)}
+          ${devInputHtml("年龄 (age)", "player.age", p.age)}
+        </div>
+        ${devInputHtml("天生性格 (innate)", "player.innate", p.innate, true)}
+        ${devInputHtml("后天经历 (learned)", "player.learned", p.learned, true)}
+        ${devInputHtml("当前心态 (currently)", "player.currently", p.currently, true)}
+        ${devInputHtml("生活习惯 (lifestyle)", "player.lifestyle", p.lifestyle, true)}
+        ${devInputHtml("背景故事 (backstory)", "player.backstory", p.backstory, true)}
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+          ${devInputHtml("初始位置 (living_area)", "player.living_area", p.living_area)}
+          ${devInputHtml("初始食物 (initial_food)", "player.initial_food", p.initial_food)}
+          ${devInputHtml("初始水 (initial_water)", "player.initial_water", p.initial_water)}
+        </div>
+      </div>`;
+      $("dev-tab-player").innerHTML = html;
+    }
+    function renderDevEnvTab() {
+      const env = devConfig.env || {};
+      const st = devConfig.model_status || {};
+      const runtime = st.runtime || {};
+      const detected = Array.isArray(st.detected_model_files) ? st.detected_model_files : (Array.isArray(st.detected_gguf_files) ? st.detected_gguf_files : []);
+      const depOk = !!runtime.exists;
+      const modelOk = !!st.exists || detected.length > 0;
+      const statusBg = depOk && modelOk ? "#eef7ee" : "#fff6d8";
+      const statusColor = depOk && modelOk ? "#264" : "#8a5a00";
+      const statusHtml = `
+        <div style="margin:8px 0 10px;padding:10px;background:${statusBg};color:${statusColor};border-radius:6px;font-size:12px;line-height:1.55">
+          <div><b>本地 LLM 状态</b></div>
+          <div>llama.cpp runtime：${depOk ? escHtml(runtime.executable_path || "已找到") : "未找到（启动脚本会尝试自动下载/准备）"}</div>
+          <div>配置模型路径：<code>${escHtml(st.local_path || env.LLM_MODEL_PATH || "")}</code></div>
+          <div>模型文件：${st.exists ? `已找到（${st.size_bytes || 0} bytes）` : "当前路径未找到"}</div>
+          ${detected.length ? `<div>扫描到模型：${detected.map(x => `<code>${escHtml(x)}</code>`).join("；")}</div>` : `<div>扫描到模型：无</div>`}
+          ${!depOk ? `<div style="margin-top:4px">请运行：<code>python -m game.llm.preflight --prepare</code>，或直接双击 <code>启动游戏.bat</code>。</div>` : ""}
+          ${depOk && !modelOk ? `<div style="margin-top:4px">如果你已有本地模型，请把 <code>LLM_MODEL_PATH</code> 改成准确的 <code>.gguf</code> 文件路径。本项目现在强制使用 GGUF。</div>` : ""}
+        </div>`;
+      const html = `
+        <p style="color:#7a6440;font-size:12px">这些值会写入项目根目录的 <code>.env</code>。项目使用内置 llama.cpp runtime 调用本地 GGUF 模型，不需要 API Key、Ollama 或 localhost 模型服务。若 <code>LLM_MODEL_PATH</code> 指向已有 GGUF 文件，会直接加载；不存在时按配置自动下载。</p>
+        ${statusHtml}
+        ${devInputHtml("LLM_MODEL_PATH (已有GGUF模型路径)", "env.LLM_MODEL_PATH", env.LLM_MODEL_PATH)}
+        ${devInputHtml("LLM_MODEL_SEARCH_DIRS (GGUF搜索目录，分号分隔)", "env.LLM_MODEL_SEARCH_DIRS", env.LLM_MODEL_SEARCH_DIRS)}
+        ${devInputHtml("LLM_RUNTIME_DIR (llama.cpp运行时目录)", "env.LLM_RUNTIME_DIR", env.LLM_RUNTIME_DIR)}
+        ${devInputHtml("LLM_EXECUTABLE_PATH (llama-cli路径，可空)", "env.LLM_EXECUTABLE_PATH", env.LLM_EXECUTABLE_PATH)}
+        ${devInputHtml("LLM_RUNTIME_URL (runtime下载地址，可空)", "env.LLM_RUNTIME_URL", env.LLM_RUNTIME_URL)}
+        ${devInputHtml("LLM_SERVER_HOST (llama-server地址)", "env.LLM_SERVER_HOST", env.LLM_SERVER_HOST)}
+        ${devInputHtml("LLM_SERVER_PORT (llama-server端口)", "env.LLM_SERVER_PORT", env.LLM_SERVER_PORT)}
+        ${devInputHtml("LLM_SERVER_LOAD_TIMEOUT_SECONDS (模型首次加载等待秒数)", "env.LLM_SERVER_LOAD_TIMEOUT_SECONDS", env.LLM_SERVER_LOAD_TIMEOUT_SECONDS)}
+        ${devInputHtml("LLM_CHAT_TEMPLATE (Qwen默认chatml)", "env.LLM_CHAT_TEMPLATE", env.LLM_CHAT_TEMPLATE)}
+        ${devInputHtml("LLM_REPO_ID (自动下载仓库)", "env.LLM_REPO_ID", env.LLM_REPO_ID)}
+        ${devInputHtml("LLM_FILENAME (GGUF文件名)", "env.LLM_FILENAME", env.LLM_FILENAME)}
+        ${devInputHtml("LLM_MODEL_DIR (模型缓存目录)", "env.LLM_MODEL_DIR", env.LLM_MODEL_DIR)}
+        ${devInputHtml("LLM_N_CTX (上下文长度)", "env.LLM_N_CTX", env.LLM_N_CTX)}
+        ${devInputHtml("LLM_N_THREADS (CPU线程数，空=自动)", "env.LLM_N_THREADS", env.LLM_N_THREADS)}
+        ${devInputHtml("LLM_N_GPU_LAYERS (GPU层数，CPU填0)", "env.LLM_N_GPU_LAYERS", env.LLM_N_GPU_LAYERS)}
+        ${devInputHtml("LLM_MAX_TOKENS (单次最大输出)", "env.LLM_MAX_TOKENS", env.LLM_MAX_TOKENS)}
+        ${devInputHtml("LLM_CHAT_FORMAT (可空)", "env.LLM_CHAT_FORMAT", env.LLM_CHAT_FORMAT)}
+        ${devInputHtml("LLM_JSON_MODE (JSON 模式 true/false)", "env.LLM_JSON_MODE", env.LLM_JSON_MODE)}
+        ${devInputHtml("LLM_MAX_CONCURRENCY (本地模型并发数)", "env.LLM_MAX_CONCURRENCY", env.LLM_MAX_CONCURRENCY)}
+        ${devInputHtml("LLM_TIMEOUT_SECONDS (单次调用超时秒数)", "env.LLM_TIMEOUT_SECONDS", env.LLM_TIMEOUT_SECONDS)}
+        <div style="margin-top:8px;padding:8px;background:#eef7ee;color:#264;border-radius:6px;font-size:12px">
+          ✅ 当前为游戏内置 llama.cpp runtime 模式。默认模型：<code>Qwen2.5-1.5B-Instruct GGUF</code>。
+        </div>
+      `;
+      $("dev-tab-env").innerHTML = html;
+    }
+    function renderDevLlmLogTab() {
+      $("dev-tab-llmlog").innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <div style="color:#7a6440;font-size:12px">可视化 agent 推理决策过程：每次 LLM 调用的 system prompt + user prompt + 模型回复。最新在上。</div>
+          <div>
+            <button onclick="loadLlmLog()" style="padding:4px 10px;border-radius:4px;border:1px solid #7a6440;background:#fff;cursor:pointer">🔄 刷新</button>
+            <button onclick="clearLlmLog()" style="padding:4px 10px;border-radius:4px;border:1px solid #d76b61;background:#fff;color:#9c322b;margin-left:4px;cursor:pointer">🗑 清空</button>
+          </div>
+        </div>
+        <div id="llm-log-list" style="max-height:60vh;overflow-y:auto"></div>`;
+    }
+    async function loadLlmLog() {
+      const host = $("llm-log-list"); if (!host) return;
+      host.innerHTML = `<div style="text-align:center;padding:20px;color:#7a6440">加载中……</div>`;
+      try {
+        const r = await fetch(API + "/dev/llm_log?limit=100");
+        const data = await r.json();
+        const entries = (data.entries || []).reverse();
+        if (!entries.length) { host.innerHTML = `<div style="text-align:center;padding:20px;color:#7a6440">暂无 LLM 调用记录（开始一局游戏后再刷新）</div>`; return; }
+        host.innerHTML = entries.map((e, i) => {
+          const ts = new Date(e.ts * 1000).toLocaleTimeString();
+          const short = (e.reply || e.error || "").substring(0, 80).replace(/\n/g, " ");
+          return `<details style="background:#fff;border:1px solid #d5c7a2;border-radius:6px;margin-bottom:6px;padding:8px">
+            <summary style="cursor:pointer;font-family:monospace;font-size:12px">
+              <span style="color:${e.error?"#9c322b":"#264"}">${e.error?"❌":"✅"}</span>
+              <span style="color:#7a6440">${ts}</span>
+              <span style="color:#3a2b0f">·${e.elapsed_ms}ms</span>
+              <span style="color:${e.error?"#9c322b":"#3a2b0f"};margin-left:6px">${escHtml(short)}${short.length>=80?"…":""}</span>
+            </summary>
+            <div style="margin-top:6px;font-size:12px;padding-top:6px;border-top:1px dashed #d5c7a2">
+              <div style="color:#7a6440;margin-bottom:2px">⚙️ json_mode=${e.json_mode} · temperature=${e.temperature}</div>
+              <div style="color:#7a6440;margin:6px 0 2px">📜 system prompt:</div>
+              <pre style="background:#f5efe4;padding:6px;border-radius:4px;white-space:pre-wrap;max-height:180px;overflow-y:auto">${escHtml(e.system_prompt || "")}</pre>
+              <div style="color:#7a6440;margin:6px 0 2px">💬 user prompt:</div>
+              <pre style="background:#f5efe4;padding:6px;border-radius:4px;white-space:pre-wrap;max-height:120px;overflow-y:auto">${escHtml(e.user_prompt || "")}</pre>
+              <div style="color:#7a6440;margin:6px 0 2px">🤖 reply:</div>
+              <pre style="background:${e.error?"#fbecec":"#eef7ee"};padding:6px;border-radius:4px;white-space:pre-wrap;max-height:180px;overflow-y:auto">${escHtml(e.reply || e.error || "")}</pre>
+            </div>
+          </details>`;
+        }).join("");
+      } catch (e) {
+        host.innerHTML = `<div style="color:#9c322b">加载失败：${escHtml(e.message)}</div>`;
+      }
+    }
+    async function clearLlmLog() {
+      try {
+        await fetch(API + "/dev/llm_log/clear", { method: "POST", headers: {"Content-Type":"application/json"}, body:"{}" });
+        loadLlmLog();
+      } catch (e) { toast("清空失败："+e.message, true); }
+    }
+
+    function collectDevInputs() {
+      // Walk DOM, build patch object
+      const npcPatch = JSON.parse(JSON.stringify(devConfig.npc_data));
+      const ovPatch = JSON.parse(JSON.stringify(devConfig.overrides || {}));
+      let envPatch = null;
+      document.querySelectorAll("#dev-body [data-devkey]").forEach(el => {
+        const key = el.dataset.devkey;
+        const raw = el.value;
+        if (key.startsWith("npc.")) {
+          const [_, idx, field] = key.split(".");
+          const target = npcPatch.npc_list[parseInt(idx,10)];
+          if (!target) return;
+          if (field === "name") {
+            target.first_name = raw;
+            target.last_name = "";
+          } else if (field === "age" || field === "initial_food" || field === "initial_water") {
+            const n = parseInt(raw, 10);
+            target[field] = isNaN(n) ? target[field] : n;
+          } else {
+            target[field] = raw;
+          }
+        } else if (key.startsWith("player.")) {
+          const field = key.substring("player.".length);
+          npcPatch.player = npcPatch.player || {};
+          if (field === "age" || field === "initial_food" || field === "initial_water") {
+            const n = parseInt(raw, 10);
+            npcPatch.player[field] = isNaN(n) ? npcPatch.player[field] : n;
+          } else if (field === "name") {
+            npcPatch.player.first_name = raw;
+            npcPatch.player.last_name = "";
+          } else {
+            npcPatch.player[field] = raw;
+          }
+        } else if (key.startsWith("env.")) {
+          envPatch = envPatch || {};
+          envPatch[key.substring(4)] = raw;
+        } else if (key === "ov.preset_world_common") {
+          ovPatch.preset_world_common = raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+        } else if (key.startsWith("ov.preset_world_by_npc.")) {
+          const npcId = key.substring("ov.preset_world_by_npc.".length);
+          ovPatch.preset_world_by_npc = ovPatch.preset_world_by_npc || {};
+          const arr = raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+          if (arr.length) ovPatch.preset_world_by_npc[npcId] = arr;
+          else delete ovPatch.preset_world_by_npc[npcId];
+        } else if (key.startsWith("ov.preset_people_style.")) {
+          const npcId = key.substring("ov.preset_people_style.".length);
+          ovPatch.preset_people_style = ovPatch.preset_people_style || {};
+          if (raw.trim()) ovPatch.preset_people_style[npcId] = raw;
+          else delete ovPatch.preset_people_style[npcId];
+        } else if (key.startsWith("ov.")) {
+          const field = key.substring(3);
+          if (["init_food_min","init_food_max","init_water_min","init_water_max"].includes(field)) {
+            const n = parseInt(raw, 10);
+            ovPatch[field] = isNaN(n) ? null : n;
+          } else {
+            ovPatch[field] = raw;
+          }
+        }
+      });
+      const payload = { npc_data: npcPatch, overrides: ovPatch };
+      if (envPatch) payload.env = envPatch;
+      return payload;
+    }
+    async function saveDevConfig() {
+      const payload = collectDevInputs();
+      try {
+        const r = await fetch(API + "/dev/config", {
+          method: "POST", headers: {"Content-Type":"application/json"},
+          body: JSON.stringify(payload),
+        });
+        const data = await r.json();
+        if (!data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+        devConfig.npc_data = payload.npc_data;
+        devConfig.overrides = payload.overrides;
+        if (data.warnings && data.warnings.length) {
+          toast("⚠️ 已保存，但有警告：" + data.warnings.join("; "), true);
+        } else {
+          toast("✅ 已保存，Prompt/人物预设即时生效；初始食物水下局起用");
+        }
+      } catch (e) {
+        toast("❌ 保存失败：" + e.message, true);
+      }
+    }
+  </script>
+</body>
+</html>

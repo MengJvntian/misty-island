@@ -1,0 +1,104 @@
+{
+  "contract_version": "2.0",
+  "agent_ids": ["npc_doctor", "npc_mayor", "npc_witness"],
+  "location_ids": ["residential", "square", "fog", "campfire"],
+  "resources": {
+    "canonical": ["food", "water"],
+    "input_aliases": {
+      "fresh-water": "water"
+    }
+  },
+  "actions": {
+    "propose_trade": {
+      "required": {"offer": "dict", "request": "dict"},
+      "optional": {"trade_id": "str", "message": "str"}
+    },
+    "accept_trade": {
+      "required": {"trade_id": "str", "give": "dict", "receive": "dict"},
+      "optional": {}
+    },
+    "reject_trade": {
+      "required": {"trade_id": "str"},
+      "optional": {"reason": "str"}
+    },
+    "promise": {
+      "required": {"promise_id": "str", "content": "str"},
+      "optional": {"deadline": "str", "conditions": "dict"}
+    },
+    "form_team": {
+      "required": {"team_id": "str"},
+      "optional": {"objective": "str", "members": "list"}
+    },
+    "choose_cooperate": {
+      "required": {"interaction_id": "str"},
+      "optional": {"team": "list", "team_size": "int"}
+    },
+    "choose_betray": {
+      "required": {"interaction_id": "str"},
+      "optional": {"team": "list", "team_size": "int"}
+    },
+    "assign_duty": {
+      "required": {"duty": "str"},
+      "optional": {
+        "shift": "str",
+        "location_id": "str",
+        "duty_targets": "list"
+      }
+    },
+    "vote_exile": {
+      "required": {"round_id": "str"},
+      "optional": {"reason": "str"}
+    },
+    "listen_in": {
+      "required": {"conversation_id": "str"},
+      "optional": {"participants": "list"}
+    }
+  },
+  "memory_events": {
+    "trade_result": {
+      "tags": ["trade_result", "trade"],
+      "visibility": "trade_participants"
+    },
+    "promise": {
+      "tags": ["promise"],
+      "visibility": "promise_participants"
+    },
+    "breach": {
+      "tags": ["breach", "suspicion"],
+      "visibility": "participants_and_explicit_public_witnesses"
+    },
+    "overheard": {
+      "tags": ["overheard", "private_information"],
+      "visibility": "listener_only"
+    },
+    "team_result": {
+      "tags": ["team_result", "team"],
+      "visibility": "team_members"
+    },
+    "duty_assignment": {
+      "tags": ["duty_assignment", "duty"],
+      "visibility": "assignee_and_assigner"
+    },
+    "vote_result": {
+      "tags": ["vote_result", "vote"],
+      "visibility": "voters_and_candidate"
+    },
+    "elimination": {
+      "tags": ["elimination"],
+      "visibility": "eliminated_and_explicit_public_witnesses"
+    }
+  },
+  "privacy": {
+    "prompt_allows": [
+      "current_agent_own_inventory",
+      "public_world_facts",
+      "current_agent_memories"
+    ],
+    "prompt_forbids": [
+      "other_agent_inventory",
+      "other_agent_hidden_goal",
+      "unauthorized_secret",
+      "other_agent_private_memory"
+    ]
+  }
+}

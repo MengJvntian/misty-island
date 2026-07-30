@@ -1,0 +1,34 @@
+{
+  "events": [
+    {
+      "event_id": "event_doctor_threat",
+      "event_type": "player_threatened_npc",
+      "actor_id": "player",
+      "target_id": "npc_doctor",
+      "location_id": "residential",
+      "intensity": 0.8,
+      "timestamp": 120,
+      "payload": {}
+    },
+    {
+      "event_id": "event_mayor_help",
+      "event_type": "player_helped_npc",
+      "actor_id": "player",
+      "target_id": "npc_mayor",
+      "location_id": "square",
+      "intensity": 0.5,
+      "timestamp": 121,
+      "payload": {}
+    },
+    {
+      "event_id": "event_witness_secret",
+      "event_type": "npc_learned_secret",
+      "actor_id": "npc_mayor",
+      "target_id": "npc_witness",
+      "location_id": "campfire",
+      "intensity": 0.7,
+      "timestamp": 122,
+      "payload": {}
+    }
+  ]
+}
