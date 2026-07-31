@@ -136,7 +136,7 @@ class GameService:
     SNAPSHOT_VERSION = "role4-local-runtime.v2"
     ROUND1_REQUIRED_TALKS = 1
     ROUND2_MAX_OVERHEARS = 0  # 0 = 不限次数（GAME_INTRO 已改为可自由偷听所有组）
-    ROUND2_MAX_NEGOTIATION_ROUNDS = 3
+    ROUND2_MAX_NEGOTIATION_ROUNDS = 1
     ROUND2_MAX_GROUPS = 8  # 第二回合最多生成 8 组 NPC 对话
     PHASE_ROUND1_CHAT = "round_1_chat"
     PHASE_ROUND2_ENTRY = "round_2_entry"
@@ -610,7 +610,7 @@ class GameService:
                 # 玩家可以看自己的私人库存（NPC 的仍隐藏）
                 try:
                     inv = self.world_api.get_private_inventory("player") or {}
-                    character["private_inventory"] = {
+                    character["inventory"] = {
                         "food": int(inv.get("food", 0)),
                         "water": int(inv.get("water", 0)),
                     }
@@ -1962,11 +1962,18 @@ class GameService:
             "day": day, "location_id": location_id, "alive": alive,
             "food": inv.get("food", 0), "water": inv.get("water", 0),
             "player_profile": self._player_display_style(),
+            "memory_block": self._memory_prompt_block([npc_id]),
         }
         system = self._render_prompt("chat_prompt_template", self._DEFAULT_CHAT_PROMPT_TEMPLATE, ctx)
         # 把玩家 profile 也补充进去（默认模板里没写占位符，直接追加一行更保险）
         if "{player_profile}" not in (self._dev_overrides.get("chat_prompt_template") or ""):
             system = system + "\n\n【玩家信息】" + self._player_display_style()
+        if "{memory_block}" not in (self._dev_overrides.get("chat_prompt_template") or ""):
+            system = system + (
+                "\n\n【你的近期记忆】\n"
+                + str(ctx["memory_block"])
+                + "\n请先参考这些记忆再回答。若玩家提到过去的对话、承诺、态度或资源线索，要自然承认并延续；不要表现得像第一次见面。"
+            )
         system = self._SURVIVAL_GOAL_PREFIX + "\n" + system + self._INNER_PROMPT_SUFFIX
         user = f"玩家(另一名幸存者)走到你面前说：「{message}」\n请以{name}的身份回复。"
         try:
@@ -2188,7 +2195,9 @@ class GameService:
             candidate = self._round2_next_candidate_group(available)
             if candidate is None:
                 self._round2_complete = True
-                return self._round2_conversation_payload(include_messages=False)
+                payload = self._round2_conversation_payload(include_messages=False)
+                self._autosave_snapshot_quietly()
+                return payload
             participants = list(candidate.get("participants", candidate) if isinstance(candidate, dict) else candidate)
             forced = bool(candidate.get("forced", False)) if isinstance(candidate, dict) else False
             negotiation_round = int(candidate.get("negotiation_round", self._round2_negotiation_round))
@@ -2208,45 +2217,39 @@ class GameService:
                 # Round 2 只聊天，不组队：intent/accepted 恒为假；不累加到 _round2_teams
                 self._round2_conversation_groups.append(result)
                 self._round2_attempts += 1
-                if len(self._round2_conversation_groups) >= self.ROUND2_MAX_GROUPS:
+                if not self._round2_actor_queue:
                     self._round2_complete = True
-                return self._round2_conversation_payload(include_messages=False)
+                payload = self._round2_conversation_payload(include_messages=False)
+                self._autosave_snapshot_quietly()
+                return payload
 
         with self._lock:
             self._round2_complete = True
-            return self._round2_conversation_payload(include_messages=False)
+            payload = self._round2_conversation_payload(include_messages=False)
+            self._autosave_snapshot_quietly()
+            return payload
 
     def _round2_next_candidate_group(self, available: list[str]) -> dict[str, Any] | None:
-        while self._round2_negotiation_round <= self.ROUND2_MAX_NEGOTIATION_ROUNDS:
-            while self._round2_actor_queue:
-                actor_id = self._round2_actor_queue.pop(0)
-                if actor_id not in available or not self.world_api.is_alive(actor_id):
-                    continue
-                candidate = self._round2_choose_actor_candidate(
-                    actor_id,
-                    available,
-                    negotiation_round=self._round2_negotiation_round,
-                )
-                if candidate is not None:
-                    return candidate
-            self._round2_negotiation_round += 1
-            if self._round2_negotiation_round <= self.ROUND2_MAX_NEGOTIATION_ROUNDS:
-                self._round2_actor_queue = self._round2_order_round_actors(available)
+        while self._round2_actor_queue:
+            actor_id = self._round2_actor_queue.pop(0)
+            if actor_id not in available or not self.world_api.is_alive(actor_id):
+                continue
+            candidate = self._round2_choose_actor_candidate(
+                actor_id,
+                available,
+                negotiation_round=1,
+            )
+            if candidate is not None:
+                return candidate
 
-        # Round 2 只聊天不组队；negotiation rounds 全跑完即视为完成，
-        # 不再进入 forced-team 阶段（组队交给 Round 3 群聊）。
+        # Round 2 only runs one initiator pass: each living NPC gets one chance
+        # to pick one or two partners through LLM relationship reasoning.
         return None
 
     def _round2_order_round_actors(self, available: list[str]) -> list[str]:
-        appear = getattr(self, "_round2_actor_appearance", {}) or {}
-        unpromised = [npc_id for npc_id in available if npc_id not in self._round2_promised_npcs]
-        promised = [npc_id for npc_id in available if npc_id in self._round2_promised_npcs]
-        random.shuffle(unpromised)
-        random.shuffle(promised)
-        # 出场次数少的优先，同次数内保持刚才的随机顺序
-        unpromised.sort(key=lambda x: appear.get(x, 0))
-        promised.sort(key=lambda x: appear.get(x, 0))
-        return [*unpromised, *promised]
+        # Deterministic initiator loop. Partner selection is still dynamic and
+        # delegated to the LLM using trust / affinity / suspicion context.
+        return [npc_id for npc_id in sorted(available) if self.world_api.is_alive(npc_id)]
 
     def _round2_choose_actor_candidate(
         self,
@@ -2558,15 +2561,35 @@ class GameService:
         return context
 
     def _round2_recent_memory_context(self, npc_ids: list[str]) -> dict[str, list[str]]:
-        memory = self.adapter.integrated.planner.memory
-        context: dict[str, list[str]] = {}
+        return {
+            npc_id: self._recent_memory_summaries(npc_id, limit=6)
+            for npc_id in npc_ids
+        }
+
+    def _recent_memory_summaries(self, npc_id: str, *, limit: int = 6) -> list[str]:
+        try:
+            records = self.adapter.integrated.planner.memory.list_for_agent(npc_id)[-limit:]
+        except Exception:
+            records = []
+        summaries: list[str] = []
+        for record in records:
+            summary = str(getattr(record, "summary", "") or "").strip()
+            if summary:
+                summaries.append(summary)
+        return summaries
+
+    def _memory_prompt_block(self, npc_ids: list[str]) -> str:
+        lines: list[str] = []
         for npc_id in npc_ids:
-            try:
-                records = memory.list_for_agent(npc_id)[-3:]
-            except Exception:
-                records = []
-            context[npc_id] = [record.summary for record in records]
-        return context
+            profile = self._NPC_PROFILES.get(npc_id)
+            name = npc_display_name(profile) if profile else npc_id
+            memories = self._recent_memory_summaries(npc_id, limit=6)
+            if memories:
+                lines.append(f"{name} 的近期记忆：")
+                lines.extend(f"- {item}" for item in memories)
+            else:
+                lines.append(f"{name} 的近期记忆：暂无。")
+        return "\n".join(lines)
 
     def _round2_forced_group_for_unpromised(self, npc_id: str, npc_ids: list[str]) -> list[str]:
         others = [item for item in npc_ids if item != npc_id]
@@ -2600,6 +2623,24 @@ class GameService:
         stale_groups = any(group.get("day") != current_day for group in self._round2_conversation_groups)
         if self._round2_day != current_day or stale_groups:
             self._reset_round2_state(current_day)
+            return
+        if self._round2_conversation_started and not self._round2_complete:
+            available = [
+                npc_id for npc_id in (self._round2_available_npcs or sorted(self.agent_ids))
+                if self.world_api.is_alive(npc_id)
+            ]
+            self._round2_available_npcs = available
+            initiated = {
+                group.get("initiator_id")
+                for group in self._round2_conversation_groups
+                if isinstance(group.get("initiator_id"), str)
+            }
+            if not self._round2_actor_queue:
+                remaining = [npc_id for npc_id in self._round2_order_round_actors(available) if npc_id not in initiated]
+                if remaining:
+                    self._round2_actor_queue = remaining
+                else:
+                    self._round2_complete = True
 
     def _mark_round2_group_overheard(self, group_id: str) -> None:
         for entry in self._chat_log:
@@ -2660,6 +2701,7 @@ class GameService:
         }
         location_id = (self.world_api.get_position(participants[0]) or {}).get("location_id", "square")
         prompt_names = "、".join(names.values())
+        memory_block = self._memory_prompt_block(participants)
         # 用中文明确规格 + few-shot 示例，显著提升 JSON 结构一致性
         system = (
             "你是《迷雾孤岛》的对话导演。为一组幸存者生成一段"
@@ -2675,6 +2717,12 @@ class GameService:
             "{\"speaker\":\"乙\",\"content\":\"我想先看看谁靠谱，雾北那块听说资源多。\"},"
             "{\"speaker\":\"丙\",\"content\":\"我更担心背后有人捅刀，先聊聊看。\"}"
             "],\"team_intent\":{\"甲\":false,\"乙\":false,\"丙\":false}}"
+        )
+        system = system + (
+            "\n\n【参与者近期记忆】\n"
+            + memory_block
+            + "\n生成对话前先参考这些记忆。每个 NPC 只能依据自己的记忆和当前听到的话发言；"
+            "如果记忆里有过去的承诺、冲突、被背叛、资源线索或组队倾向，要自然影响语气和选择。"
         )
         forced_note = "剧情所需，让他们都开口说点意向，不要拒绝对话本身。" if forced else "话题围绕互相打探、交换情报，不要做出具体组队承诺。"
         user = (
@@ -3221,6 +3269,12 @@ class GameService:
             temporary.replace(self.snapshot_path)
             return str(self.snapshot_path)
 
+    def _autosave_snapshot_quietly(self) -> None:
+        try:
+            self.save_snapshot()
+        except Exception:
+            logging.getLogger("game.snapshot").exception("autosave snapshot failed")
+
     def load_snapshot(self) -> str:
         with self._lock:
             candidates = [self.snapshot_path, self.snapshot_path.with_name(self.snapshot_path.name + ".bak")]
@@ -3373,10 +3427,15 @@ class GameService:
         self._round2_overheard_group_id = overheard if isinstance(overheard, str) else None
         overheard_ids = round2.get("overheard_group_ids")
         if isinstance(overheard_ids, list):
-            self._round2_overheard_group_ids = [
+            restored_overheard_ids = [
                 item for item in overheard_ids
                 if isinstance(item, str)
-            ][:self.ROUND2_MAX_OVERHEARS]
+            ]
+            self._round2_overheard_group_ids = (
+                restored_overheard_ids
+                if self.ROUND2_MAX_OVERHEARS <= 0
+                else restored_overheard_ids[:self.ROUND2_MAX_OVERHEARS]
+            )
         elif self._round2_overheard_group_id:
             self._round2_overheard_group_ids = [self._round2_overheard_group_id]
         else:
@@ -3680,10 +3739,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             return False
         if not target.is_file():
-            if "." not in Path(relative).name:
-                target = FRONTEND_ROOT / "index.html"
-            if not target.is_file():
-                return False
+            return False
         body = target.read_bytes()
         self.send_response(HTTPStatus.OK)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -3704,6 +3760,11 @@ def create_server(
     client: Any | None = None,
 ) -> ThreadingHTTPServer:
     service = GameService(client)
+    if os.environ.get("ROLE4_AUTO_LOAD_SNAPSHOT", "").strip().lower() in {"1", "true", "yes", "on"}:
+        try:
+            service.load_snapshot()
+        except Exception:
+            logging.getLogger("game.snapshot").info("No usable snapshot to auto-load", exc_info=True)
 
     class BoundRequestHandler(RequestHandler):
         pass

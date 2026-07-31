@@ -21,7 +21,8 @@ from game.llm.preflight import run_preflight
 from game.server import create_server
 
 
-ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+ASSET_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+RUN_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 
 
 def _serve_api() -> None:
@@ -30,14 +31,16 @@ def _serve_api() -> None:
 
 
 def _serve_frontend() -> None:
-    frontend = ROOT / "frontend"
+    frontend = ASSET_ROOT / "frontend"
     handler = partial(SimpleHTTPRequestHandler, directory=str(frontend))
     server = ThreadingHTTPServer(("127.0.0.1", 5500), handler)
     server.serve_forever()
 
 
 def main() -> int:
-    os.chdir(ROOT)
+    os.chdir(RUN_ROOT)
+    os.environ.setdefault("LLM_MODEL_DIR", str(RUN_ROOT / "models"))
+    os.environ.setdefault("LLM_RUNTIME_DIR", str(RUN_ROOT / "runtime" / "llama.cpp"))
     code = run_preflight(prepare=True, json_output=False)
     if code != 0:
         print("Local AI runtime/model preparation failed. Press Enter to exit.")

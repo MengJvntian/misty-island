@@ -103,6 +103,41 @@ class DialogueClient:
         return json.dumps({"dialogue": self.MESSAGES}, ensure_ascii=False)
 
 
+class PromptCaptureClient(FakeClient):
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool | None = None,
+        temperature: float | None = None,
+    ) -> str:
+        self.calls.append({
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "json_mode": json_mode,
+            "temperature": temperature,
+        })
+        if json_mode is False:
+            return "我记得这件事，我们接着之前说的安排谈。"
+        if "one NPC's round-2 private teaming action" in system_prompt:
+            data = json.loads(user_prompt)
+            actor_id = data["actor"]["id"]
+            partner = next(item["id"] for item in data["available_npcs"] if item["id"] != actor_id)
+            return json.dumps({"action": "talk", "partners": [partner]})
+        return json.dumps({
+            "dialogue": [
+                {"speaker": "林霜", "content": "我记得之前那条线索，先别声张。"},
+                {"speaker": "苏野", "content": "那就看谁更值得信。"},
+                {"speaker": "林霜", "content": "明天再决定同行。"},
+            ],
+            "team_intent": {"林霜": False, "苏野": False},
+        }, ensure_ascii=False)
+
+
 class Round2PartnerClient(FakeClient):
     def generate(
         self,
@@ -133,6 +168,60 @@ class Round2PartnerClient(FakeClient):
         return json.dumps({
             "dialogue": [
                 {"speaker": "placeholder", "content": "round2 negotiation"},
+            ],
+            "team_intent": {},
+        })
+
+
+class Round2DynamicChoiceClient(FakeClient):
+    def __init__(self) -> None:
+        self.actor_calls: list[dict[str, object]] = []
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool | None = None,
+        temperature: float | None = None,
+    ) -> str:
+        if json_mode is False:
+            return super().generate(
+                system_prompt,
+                user_prompt,
+                json_mode=json_mode,
+                temperature=temperature,
+            )
+        if "one NPC's round-2 private teaming action" in system_prompt:
+            data = json.loads(user_prompt)
+            actor_id = data["actor"]["id"]
+            relationships = data.get("relationships", {})
+            self.actor_calls.append({
+                "actor": actor_id,
+                "relationships": relationships,
+            })
+            ranked = [
+                npc_id for npc_id, _ in sorted(
+                    relationships.items(),
+                    key=lambda item: (
+                        item[1].get("trust", 0) + item[1].get("affinity", 0) - item[1].get("suspicion", 0)
+                    ) if isinstance(item[1], dict) else 0,
+                    reverse=True,
+                )
+                if npc_id != actor_id
+            ]
+            fallback = [
+                item["id"] for item in data["available_npcs"]
+                if item["id"] != actor_id and item["id"] not in ranked
+            ]
+            partners = [*ranked, *fallback][:2]
+            return json.dumps({
+                "action": "talk",
+                "partners": partners,
+            })
+        return json.dumps({
+            "dialogue": [
+                {"speaker": "placeholder", "content": "round2 dynamic negotiation"},
             ],
             "team_intent": {},
         })
@@ -500,6 +589,23 @@ class GameServiceTests(unittest.TestCase):
         self.assertEqual(memory.metadata["reply"], response["reply"])
         self.assertEqual(response["progress"]["talked_npc_ids"], ["npc_doctor"])
 
+    def test_player_npc_chat_prompt_includes_recent_memory(self) -> None:
+        client = PromptCaptureClient()
+        service = GameService(client)
+        service.reset_game()
+        service.adapter.integrated.planner.memory.add(
+            "npc_doctor",
+            "玩家昨天承诺会把水源线索告诉林霜。",
+            timestamp=1,
+        )
+
+        service.chat_talk("npc_doctor", "你还记得我昨天说过什么吗？")
+
+        prompt = str(client.calls[0]["system_prompt"])
+        self.assertIn("【你的近期记忆】", prompt)
+        self.assertIn("玩家昨天承诺会把水源线索告诉林霜。", prompt)
+        self.assertIn("不要表现得像第一次见面", prompt)
+
     def test_snapshot_restores_chat_validation_state(self) -> None:
         client = CountingReplyClient()
         service = GameService(client)
@@ -786,7 +892,78 @@ class GameServiceTests(unittest.TestCase):
             memories = service.adapter.integrated.planner.memory.list_for_agent(npc_id)
             self.assertTrue(any(record.metadata.get("round2_group_id") == group["id"] for record in memories))
 
-    def test_round2_tries_three_free_rounds_before_forced_grouping(self) -> None:
+    def test_round2_dialogue_prompt_includes_participant_memories(self) -> None:
+        client = PromptCaptureClient()
+        service = GameService(client)
+        service.reset_game()
+        service.adapter.integrated.planner.memory.add(
+            "npc_04",
+            "赵岩记得白露曾暗示雾北有资源。",
+            timestamp=1,
+        )
+        service.adapter.integrated.planner.memory.add(
+            "npc_05",
+            "白露记得赵岩不愿公开真实库存。",
+            timestamp=2,
+        )
+        service.chat_talk("npc_doctor", "prepare round2")
+        service.advance_game()
+
+        service.round2_start_conversations()
+
+        prompts = [str(call["system_prompt"]) for call in client.calls]
+        dialogue_prompt = next(prompt for prompt in prompts if "【参与者近期记忆】" in prompt)
+        self.assertIn("赵岩记得白露曾暗示雾北有资源。", dialogue_prompt)
+        self.assertIn("生成对话前先参考这些记忆", dialogue_prompt)
+
+    def test_round2_polls_each_npc_once_and_uses_relationship_context(self) -> None:
+        client = Round2DynamicChoiceClient()
+        service = GameService(client)
+        service.reset_game()
+        service.adapter.integrated.system.state_manager.update_relationship(
+            "npc_doctor",
+            "npc_mayor",
+            {"trust": 0.8, "affinity": 0.7, "suspicion": -0.1},
+        )
+        service.chat_talk("npc_doctor", "prepare round2")
+        service.advance_game()
+
+        status = service.round2_start_conversations()
+        while not status["complete"]:
+            status = service.round2_start_conversations()
+
+        initiators = [group["initiator_id"] for group in status["groups"]]
+        self.assertEqual(initiators, sorted(service.agent_ids))
+        self.assertEqual(len(client.actor_calls), len(service.agent_ids))
+        self.assertTrue(all(2 <= len(group["participants"]) <= 3 for group in status["groups"]))
+        doctor_call = next(call for call in client.actor_calls if call["actor"] == "npc_doctor")
+        self.assertIn("npc_mayor", doctor_call["relationships"])
+
+    def test_round2_rebuilds_incomplete_actor_queue_after_reconnect(self) -> None:
+        client = Round2DynamicChoiceClient()
+        service = GameService(client)
+        service.reset_game()
+        service.chat_talk("npc_doctor", "prepare round2")
+        service.advance_game()
+
+        started = service.round2_start_conversations()
+        self.assertFalse(started["complete"])
+        snapshot = service.export_snapshot()
+        snapshot["round2_conversations"]["actor_queue"] = []
+        snapshot["round2_conversations"]["complete"] = False
+
+        restored_client = Round2DynamicChoiceClient()
+        restored = GameService(restored_client)
+        restored.import_snapshot(snapshot)
+        continued = restored.round2_start_conversations()
+        while not continued["complete"]:
+            continued = restored.round2_start_conversations()
+
+        self.assertTrue(continued["complete"])
+        self.assertGreater(len(continued["groups"]), len(started["groups"]))
+        self.assertTrue(restored_client.actor_calls)
+
+    def test_round2_single_pass_has_no_forced_grouping(self) -> None:
         service = GameService(Round2RejectingClient())
         service.reset_game()
         service.chat_talk("npc_doctor", "prepare round2")
@@ -1151,7 +1328,7 @@ class GameServiceTests(unittest.TestCase):
 
 class RequestHandlerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.server = create_server("127.0.0.1", 0)
+        self.server = create_server("127.0.0.1", 0, client=SafeFallbackClient())
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"

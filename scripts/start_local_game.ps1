@@ -2,11 +2,118 @@
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $ProjectRoot
 
+$MinimumPythonMajor = 3
+$MinimumPythonMinor = 10
+
+function Add-PythonToCurrentPath {
+    param([Parameter(Mandatory = $true)][string]$PythonPath)
+    $pythonDir = Split-Path -Parent $PythonPath
+    $scriptsDir = Join-Path $pythonDir "Scripts"
+    $parts = @($pythonDir, $scriptsDir) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+    foreach ($part in $parts) {
+        if (($env:Path -split ';') -notcontains $part) {
+            $env:Path = "$part;$env:Path"
+        }
+    }
+}
+
+function Test-PythonUsable {
+    param([Parameter(Mandatory = $true)][string]$PythonPath)
+    try {
+        $versionOutput = & $PythonPath -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'); raise SystemExit(0 if sys.version_info >= ($MinimumPythonMajor, $MinimumPythonMinor) else 64)" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $versionOutput) {
+            return $true
+        }
+        if ($versionOutput) {
+            Write-Host "Ignoring Python $versionOutput at $PythonPath; Python $MinimumPythonMajor.$MinimumPythonMinor or newer is required." -ForegroundColor DarkYellow
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Resolve-GamePython {
+    $candidates = New-Object System.Collections.Generic.List[string]
+
+    foreach ($cmd in @("python", "python3", "py")) {
+        try {
+            $found = Get-Command $cmd -ErrorAction Stop
+            if ($found.Source) { $candidates.Add($found.Source) }
+        } catch {}
+    }
+
+    $knownRoots = @(
+        (Join-Path $env:LocalAppData "Programs\Python"),
+        "C:\Program Files\Python312",
+        "C:\Program Files\Python311",
+        "C:\Program Files\Python310",
+        "C:\Python312",
+        "C:\Python311",
+        "C:\Python310"
+    )
+
+    foreach ($root in $knownRoots) {
+        if (Test-Path -LiteralPath $root) {
+            Get-ChildItem -Path $root -Filter python.exe -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates.Add($_.FullName)
+            }
+        }
+    }
+
+    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+        if (Test-PythonUsable -PythonPath $candidate) {
+            Add-PythonToCurrentPath -PythonPath $candidate
+            return $candidate
+        }
+    }
+
+    Write-Host "No usable Python installation was found." -ForegroundColor Yellow
+    Write-Host "The game needs Python $MinimumPythonMajor.$MinimumPythonMinor or newer to start the local backend and prepare llama.cpp/model files." -ForegroundColor Yellow
+
+    $winget = $null
+    try { $winget = (Get-Command winget -ErrorAction Stop).Source } catch {}
+
+    if ($winget) {
+        Write-Host "Trying to install Python 3.12 with winget..." -ForegroundColor Yellow
+        Write-Host "If winget is broken on this computer, the script will open the official Python download page instead." -ForegroundColor DarkYellow
+        try {
+            & $winget install --id Python.Python.3.12 -e --scope user --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "winget returned exit code $LASTEXITCODE." -ForegroundColor DarkYellow
+            }
+        } catch {
+            Write-Host "winget install failed: $($_.Exception.Message)" -ForegroundColor DarkYellow
+        }
+
+        $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $env:Path = "$machinePath;$userPath;$env:Path"
+
+        $installedCandidates = @(
+            (Join-Path $env:LocalAppData "Programs\Python\Python312\python.exe"),
+            (Join-Path $env:LocalAppData "Microsoft\WindowsApps\python.exe")
+        )
+        foreach ($candidate in $installedCandidates) {
+            if ((Test-Path -LiteralPath $candidate) -and (Test-PythonUsable -PythonPath $candidate)) {
+                Add-PythonToCurrentPath -PythonPath $candidate
+                return $candidate
+            }
+        }
+    }
+
+    Write-Host ""
+    Write-Host "Automatic Python installation did not complete." -ForegroundColor Red
+    Write-Host "Please install Python manually, then run 启动游戏.bat again." -ForegroundColor Yellow
+    Write-Host "Important: during installation, check 'Add python.exe to PATH'." -ForegroundColor Yellow
+    Start-Process "https://www.python.org/downloads/windows/"
+    throw "Python is required."
+}
+
 $RuntimeDir = Join-Path $ProjectRoot "runtime"
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 $PidFile = Join-Path $RuntimeDir "local_game.pids.json"
 
-# Clean up leftover pid file and old processes
 if (Test-Path -LiteralPath $PidFile) {
     Write-Host "Detected leftover pid file, cleaning up old game processes..."
     try {
@@ -20,7 +127,6 @@ if (Test-Path -LiteralPath $PidFile) {
     Remove-Item -LiteralPath $PidFile -ErrorAction SilentlyContinue
 }
 
-# Free ports 8080, 5500 and llama-server 18080
 foreach ($port in @(8080, 5500, 18080)) {
     try {
         $conns = Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue
@@ -29,18 +135,22 @@ foreach ($port in @(8080, 5500, 18080)) {
         }
     } catch {}
 }
+
 Get-Process -Name "llama-server" -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -like (Join-Path $ProjectRoot "runtime\\llama.cpp\\*")
+    $_.Path -like (Join-Path $ProjectRoot "runtime\llama.cpp\*")
 } | ForEach-Object {
     try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
 }
 
-$Python = (Get-Command python -ErrorAction Stop).Source
+$Python = Resolve-GamePython
+Write-Host "Using Python: $Python" -ForegroundColor Green
 
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "prepare_llm_runtime.ps1")
+Write-Host "Preparing llama.cpp runtime and GGUF model..." -ForegroundColor Yellow
+& $Python -m game.llm.preflight --prepare
 if ($LASTEXITCODE -ne 0) {
     Write-Host ""
-    Write-Host "Local llama.cpp runtime/GGUF model preparation failed. Game startup stopped to avoid silent fallback dialogue." -ForegroundColor Red
+    Write-Host "Local llama.cpp runtime/GGUF model preparation failed. Game startup stopped." -ForegroundColor Red
+    Write-Host "If download is blocked, put the configured .gguf file under models\ or update config\model.json." -ForegroundColor Yellow
     exit 1
 }
 
@@ -48,8 +158,8 @@ Write-Host "Starting persistent llama-server and loading GGUF model..."
 & $Python -m game.llm.preflight --start-server
 if ($LASTEXITCODE -ne 0) {
     Write-Host ""
-    Write-Host "Persistent llama-server startup failed. Game startup stopped to avoid first-chat timeout." -ForegroundColor Red
-    Write-Host "Check runtime\\llama_server.error.log for llama.cpp details." -ForegroundColor Yellow
+    Write-Host "Persistent llama-server startup failed. Game startup stopped." -ForegroundColor Red
+    Write-Host "Check runtime\llama_server.error.log for llama.cpp details." -ForegroundColor Yellow
     exit 1
 }
 
@@ -57,8 +167,8 @@ $ApiLog = Join-Path $RuntimeDir "local_api.log"
 $ApiErrorLog = Join-Path $RuntimeDir "local_api.error.log"
 $WebLog = Join-Path $RuntimeDir "local_frontend.log"
 $WebErrorLog = Join-Path $RuntimeDir "local_frontend.error.log"
+$env:ROLE4_AUTO_LOAD_SNAPSHOT = "1"
 
-# Start API and static frontend server in background
 $Api = Start-Process -FilePath $Python -ArgumentList @("-m", "game.server") -WorkingDirectory $ProjectRoot -RedirectStandardOutput $ApiLog -RedirectStandardError $ApiErrorLog -WindowStyle Hidden -PassThru
 $Web = Start-Process -FilePath $Python -ArgumentList @("-m", "http.server", "5500", "--directory", "frontend") -WorkingDirectory $ProjectRoot -RedirectStandardOutput $WebLog -RedirectStandardError $WebErrorLog -WindowStyle Hidden -PassThru
 @{ api_pid = $Api.Id; frontend_pid = $Web.Id } | ConvertTo-Json | Set-Content -Encoding UTF8 $PidFile
@@ -66,7 +176,6 @@ $Web = Start-Process -FilePath $Python -ArgumentList @("-m", "http.server", "550
 Write-Host "Role4 API : http://127.0.0.1:8080"
 Write-Host "Game page : http://127.0.0.1:5500/index.html"
 
-# Wait until /health is ready (up to 15 seconds)
 $ready = $false
 $deadline = (Get-Date).AddSeconds(15)
 while ((Get-Date) -lt $deadline) {
@@ -84,18 +193,16 @@ if (-not $ready) {
     Write-Host "API is ready. Launching browser..."
 }
 
-# Cache-busting URL to bypass stale cache
 $cacheBuster = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 $gameUrl = "http://127.0.0.1:5500/index.html?v=$cacheBuster"
 
-# Try Chrome or Edge in incognito/private first
 $openedIncognito = $false
 $browsers = @(
-    @{ path = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe";        args = @("--incognito", $gameUrl) },
-    @{ path = "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"; args = @("--incognito", $gameUrl) },
+    @{ path = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe";         args = @("--incognito", $gameUrl) },
+    @{ path = "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe";  args = @("--incognito", $gameUrl) },
     @{ path = "$env:LocalAppData\Google\Chrome\Application\chrome.exe";         args = @("--incognito", $gameUrl) },
-    @{ path = "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe";       args = @("--inprivate", $gameUrl) },
-    @{ path = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe";args = @("--inprivate", $gameUrl) }
+    @{ path = "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe";        args = @("--inprivate", $gameUrl) },
+    @{ path = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; args = @("--inprivate", $gameUrl) }
 )
 foreach ($b in $browsers) {
     if (Test-Path -LiteralPath $b.path) {
@@ -108,9 +215,9 @@ foreach ($b in $browsers) {
 }
 
 if (-not $openedIncognito) {
-    # Fallback to default browser
     Start-Process $gameUrl
 }
 
 Write-Host ""
-Write-Host "Stop the game: run scripts\\stop_local_game.ps1 or double-click 停止游戏.bat"
+Write-Host "Stop the game: run scripts\stop_local_game.ps1 or double-click 停止游戏.bat"
+
