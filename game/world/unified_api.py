@@ -20,7 +20,7 @@ from uuid import uuid4
 from .game_config import (
     BASE_FOOD_PER_DAY, BASE_WATER_PER_DAY,
     SHIFT_FOOD_PENALTY, SHIFT_WATER_PENALTY,
-    SHIFT_COUNT, MIN_SURVIVORS, MAX_EXILE_PER_DAY, EXILE_MAJORITY_RATIO,
+    SHIFT_COUNT, MIN_SURVIVORS, EXILE_MAJORITY_RATIO, MAX_EXILE_NOMINATIONS,
     GATHER_2P_FOOD, GATHER_2P_WATER,
     GATHER_3P_FOOD, GATHER_3P_WATER,
     GATHER_COOP_POINTS, GATHER_BETRAY_POINTS,
@@ -93,10 +93,11 @@ class WorldAPI:
                  seed: int | None = None,
                  rng: random.Random | None = None):
         self.npc_data_path = Path(npc_data_path) if npc_data_path else None
-        self.world_state = WorldState()
+        self._stock_rng = random.Random(seed) if seed is not None else random.SystemRandom()
         self._rng = rng if rng is not None else (
             random.Random(seed) if seed is not None else random.SystemRandom()
         )
+        self.world_state = WorldState()
         # 收集中的中间状态：{interaction_id: [(agent_id, choice), ...]}
         self._pending_gathers: dict[str, list[tuple[str, str]]] = {}
 
@@ -105,7 +106,7 @@ class WorldAPI:
     def init_game(self, agent_ids: list[str]) -> dict[str, Any]:
         """Load NPC data、initial resource and world state."""
         if self.npc_data_path and self.npc_data_path.exists():
-            self.world_state.init_from_npc_data(str(self.npc_data_path))
+            self.world_state.init_from_npc_data(str(self.npc_data_path), stock_rng=self._stock_rng)
         else:
             for aid in agent_ids:
                 self.world_state.alive_agents.add(aid)
@@ -133,6 +134,8 @@ class WorldAPI:
         if to_location_id not in VALID_LOCATIONS:
             return ActionResult(False, "move", agent_id,
                                 reason=f"Unknown location: {to_location_id}")
+        if to_location_id == "fog" and self.world_state.is_night():
+            return ActionResult(False, "move", agent_id, reason="夜间禁止进入迷雾")
         self.world_state.set_position(agent_id, 0, 0, to_location_id)
         self._step()
         ev = self._make_event("move", agent_id, location_id=to_location_id)
@@ -521,8 +524,11 @@ class WorldAPI:
         return ans
 
     # ---- legacy alias: team as [(agent_id, choice), ...] ----
+    def roll_gather_decision(self) -> float:
+        return self._rng.random()
+
     def do_gather_settle_direct(self, team: list[tuple[str, str]],
-                                team_size: int = 2) -> list[ActionResult]:
+                                team_size: int = 2, *, betray_targets: dict | None = None) -> list[ActionResult]:
         """Direct gather settlement with explicit team list.
         Uses injectable RNG for deterministic tests.
         夜间禁止在迷雾区结算搜集。
@@ -536,6 +542,10 @@ class WorldAPI:
                                      reason=f"{agent_id} is not alive")]
         choices = [c for _, c in team]
         mode = self._determine_gather_mode(choices)
+        if mode == "alliance_betray" and betray_targets is not None:
+            victim = next(actor for actor, choice in team if choice == "cooperate")
+            if any(betray_targets.get(actor) != victim for actor, choice in team if choice == "betray"):
+                mode = "single_betray"
         if team_size == 2:
             food_yield, water_yield = GATHER_2P_FOOD, GATHER_2P_WATER
         else:
@@ -612,17 +622,26 @@ class WorldAPI:
             # 受害者 0 收益 且 私库额外 -GATHER_STEAL_POINTS
             allies = [aid for aid, c in team if c == "betray"]
             victims = [aid for aid, c in team if c == "cooperate"]
+            victim = victims[0]
+            remaining = dict(self.world_state.get_private_inventory(victim))
+            stolen = {"food": 0, "water": 0}
             for aid in allies:
-                f, w = _split(GATHER_COOP_POINTS)
+                f, w = _split(1)
+                first = "food" if _split(1)[0] else "water"
+                second = "water" if first == "food" else "food"
+                for resource in (first, second):
+                    if remaining.get(resource, 0) > 0:
+                        remaining[resource] -= 1
+                        stolen[resource] += 1
+                        f += int(resource == "food")
+                        w += int(resource == "water")
+                        break
                 results[aid] = {"food": f, "water": w, "status": "alliance_betray"}
-            for aid in victims:
-                # 掠夺时私库损失也独立随机分配 food/water
-                lf, lw = _split(GATHER_STEAL_POINTS)
-                results[aid] = {
-                    "food": -lf, "water": -lw,
-                    "status": "victim_of_alliance",
-                    "stolen_food": lf, "stolen_water": lw,
-                }
+            results[victim] = {
+                "food": -stolen["food"], "water": -stolen["water"],
+                "status": "victim_of_alliance",
+                "stolen_food": stolen["food"], "stolen_water": stolen["water"],
+            }
 
         elif mode == "all_betray":
             if n == 2:
@@ -658,12 +677,14 @@ class WorldAPI:
     def do_assign_duty(self, agent_id: str, target_id: str, duty: str,
                        shift: str = "night",
                        location_id: str = "",
-                       duty_targets: list[str] | None = None) -> ActionResult:
+                       duty_targets: list[str] | None = None, *,
+                       allow_short_roster: bool = False) -> ActionResult:
         """Assign duty targets for the night."""
         targets = duty_targets or [target_id]
-        if len(targets) != SHIFT_COUNT:
+        required = min(SHIFT_COUNT, len(self.alive_agents)) if allow_short_roster else SHIFT_COUNT
+        if len(targets) != required or len(set(targets)) != required:
             return ActionResult(False, "assign_duty", agent_id,
-                                reason=f"Need exactly {SHIFT_COUNT} duty agents, got {len(targets)}")
+                                reason=f"Need exactly {required} duty agents, got {len(targets)}")
         try:
             self.world_state.require_alive(agent_id)
             for dt in targets:
@@ -693,10 +714,17 @@ class WorldAPI:
             self.world_state.require_alive(voter_id)
         except ValueError as e:
             return ActionResult(False, "vote_exile", voter_id, reason=str(e))
+        if voter_id == target_id:
+            return ActionResult(False, "vote_exile", voter_id, reason="不能投票流放自己")
         if target_id not in self.world_state.alive_agents:
             return ActionResult(False, "vote_exile", voter_id,
                                 reason=f"{target_id} is not a valid exile target")
         self.world_state.vote_records.setdefault(self.day, [])
+        if any(vote["voter"] == voter_id and vote["round_id"] == round_id
+               for vote in self.world_state.vote_records[self.day]):
+            return ActionResult(False, "vote_exile", voter_id, reason="本轮已经投票")
+        if sum(vote["voter"] == voter_id for vote in self.world_state.vote_records[self.day]) >= MAX_EXILE_NOMINATIONS:
+            return ActionResult(False, "vote_exile", voter_id, reason=f"每人每晚最多投 {MAX_EXILE_NOMINATIONS} 票")
         self.world_state.vote_records[self.day].append(
             {"voter": voter_id, "target": target_id, "round_id": round_id, "reason": reason}
         )
@@ -712,33 +740,38 @@ class WorldAPI:
                             event=ev,
                             details={"round_id": round_id})
 
-    def settle_exile_votes(self) -> list[str]:
-        """Tally today's votes and exile targets whose votes exceed the majority
-        threshold. Up to MAX_EXILE_PER_DAY (=3) may be exiled per day.
+    @staticmethod
+    def exile_votes_required(alive_count: int) -> int:
+        return max(0, alive_count - 1) // 2 + 1
 
-        规则（GAME_INTRO §六）：过半票即执行；每天最多 3 人；票数从高到低排序；
-        平票时按 agent_id 稳定排序，且平票也需超过阈值才被淘汰。
-        """
+    @staticmethod
+    def exile_limit(alive_count: int) -> int:
+        return max(0, alive_count // 2 - 1)
+
+    def settle_exile_votes(self, *, round_prefix: str | None = None) -> list[str]:
+        """按开票时的存活人数计算通过票数与流放上限。"""
+        if any(death["day"] == self.day and death["cause"] == "exiled"
+               for death in self.world_state.death_log):
+            return []
         votes = self.world_state.vote_records.get(self.day, [])
+        if round_prefix is not None:
+            votes = [vote for vote in votes if vote["round_id"].startswith(round_prefix)]
         if not votes:
             return []
         tally: dict[str, int] = {}
-        for r in votes:
-            tally[r["target"]] = tally.get(r["target"], 0) + 1
+        alive_at_vote = set(self.world_state.alive_agents)
+        for voter, target in {(r["voter"], r["target"]) for r in votes}:
+            if voter != target and voter in alive_at_vote and target in alive_at_vote:
+                tally[target] = tally.get(target, 0) + 1
         # 存活人数用于计算过半阈值（按当前活人数）
-        alive_count = len(self.world_state.alive_agents)
-        threshold = alive_count * EXILE_MAJORITY_RATIO
+        alive_count = len(alive_at_vote)
+        votes_required = self.exile_votes_required(alive_count)
+        exile_limit = self.exile_limit(alive_count)
         # 票数从高到低；同票按 agent_id 稳定排序，保证确定性
         ranked = sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))
-        exiled: list[str] = []
-        for target, count in ranked:
-            if count <= threshold:
-                break
-            if len(exiled) >= MAX_EXILE_PER_DAY:
-                break
-            if target not in self.world_state.alive_agents:
-                continue
-            self.world_state.kill_agent(target, "exiled")
+        passed = [(target, count) for target, count in ranked if count >= votes_required][:exile_limit]
+        self.world_state.kill_agents([{"agent_id": target, "cause": "exiled"} for target, _ in passed])
+        for target, count in passed:
             self.world_state.push_public_event(
                 "elimination", f"{target} eliminated: exiled ({count} votes)"
             )
@@ -748,14 +781,14 @@ class WorldAPI:
                     "cause": "exiled",
                     "vote_count": count,
                     "vote_tally": dict(tally),
-                    "threshold": threshold,
+                    "threshold": (alive_count - 1) * EXILE_MAJORITY_RATIO,
+                    "votes_required": votes_required,
                     "alive_at_vote": alive_count,
                 },
                 intensity=1.0,
             )
             self.world_state.record_game_event(ev)
-            exiled.append(target)
-        return exiled
+        return [target for target, _ in passed]
 
     # ---- 第 5 天上船投票 ----
     def do_vote_escape(self, voter_id: str, target_id: str,
@@ -872,6 +905,7 @@ class WorldAPI:
             self.world_state.record_game_event(ev)
         self.world_state.shift_agents = []
         self.world_state.day += 1
+        self.world_state.set_time_of_day("day")
         return {"deaths": deaths, "alive_count": len(self.world_state.alive_agents)}
 
     # ========================================================================

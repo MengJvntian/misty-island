@@ -1,7 +1,0 @@
-{
-  "npc_id": "npc_doctor",
-  "abilities": ["talk", "move", "inspect", "wait"],
-  "values": ["生存", "维持群体人道底线"],
-  "initial_state": {"task_state": "surviving", "energy": 0.9, "health": 1.0, "emotions": {"joy": 0.2, "sadness": 0.05, "anger": 0.0, "fear": 0.2}, "relationships": {"player": {"trust": 0.5, "suspicion": 0.0, "affinity": 0.5}}},
-  "goals": [{"goal_id": "survive_day", "description": "在资源匮乏的孤岛上活到下一天", "base_priority": 0.9}]
-}

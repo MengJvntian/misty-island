@@ -145,16 +145,16 @@ Get-Process -Name "llama-server" -ErrorAction SilentlyContinue | Where-Object {
 $Python = Resolve-GamePython
 Write-Host "Using Python: $Python" -ForegroundColor Green
 
-Write-Host "Preparing llama.cpp runtime and GGUF model..." -ForegroundColor Yellow
+Write-Host "Checking model configuration and preparing local files if needed..." -ForegroundColor Yellow
 & $Python -m game.llm.preflight --prepare
 if ($LASTEXITCODE -ne 0) {
     Write-Host ""
-    Write-Host "Local llama.cpp runtime/GGUF model preparation failed. Game startup stopped." -ForegroundColor Red
-    Write-Host "If download is blocked, put the configured .gguf file under models\ or update config\model.json." -ForegroundColor Yellow
+    Write-Host "Model configuration or preparation failed. Game startup stopped." -ForegroundColor Red
+    Write-Host "See the failed download source above. For runtime, set LLM_EXECUTABLE_PATH in .env. For GGUF, use models\ or update config\model.json." -ForegroundColor Yellow
     exit 1
 }
 
-Write-Host "Starting persistent llama-server and loading GGUF model..."
+Write-Host "Starting the configured model runtime..."
 & $Python -m game.llm.preflight --start-server
 if ($LASTEXITCODE -ne 0) {
     Write-Host ""

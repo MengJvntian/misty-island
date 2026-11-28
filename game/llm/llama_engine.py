@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from threading import BoundedSemaphore
+from time import monotonic
 from typing import Any
 
 from .downloader import ModelLoader, ModelResourceConfig
@@ -46,21 +47,31 @@ class LlamaCppEngine:
         *,
         json_mode: bool = False,
         temperature: float = 0.2,
+        timeout_seconds: float | None = None,
+        max_tokens: int | None = None,
+        grammar: str | None = None,
     ) -> str:
-        with self._gate:
+        deadline = monotonic() + min(self.timeout_seconds, timeout_seconds or self.timeout_seconds)
+        if not self._gate.acquire(timeout=max(0, deadline - monotonic())):
+            raise TimeoutError("Local model queue timed out")
+        try:
             model_path = self.model_loader.ensure_model()
             self._logger.info("Running llama.cpp model=%s", model_path)
+            format_options = {"grammar": grammar} if grammar else {}
             return self.runtime.chat(
                 model_path=model_path,
                 messages=messages,
                 n_ctx=self.n_ctx,
                 n_threads=self.n_threads,
                 n_gpu_layers=self.n_gpu_layers,
-                max_tokens=self.max_tokens,
+                max_tokens=min(self.max_tokens, max_tokens or self.max_tokens),
                 temperature=temperature,
                 json_mode=json_mode,
-                timeout_seconds=self.timeout_seconds,
+                timeout_seconds=max(0.01, deadline - monotonic()),
+                **format_options,
             )
+        finally:
+            self._gate.release()
 
     def status(self) -> dict[str, Any]:
         return {

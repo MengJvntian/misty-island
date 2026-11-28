@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 import hashlib
 from http.client import IncompleteRead
 import json
+import logging
+import re
 from pathlib import Path
 import time
 from typing import Any, Callable
@@ -18,6 +20,20 @@ GGUF_EXTENSION = ".gguf"
 
 
 ProgressCallback = Callable[[int, int | None], None]
+logger = logging.getLogger(__name__)
+
+
+class _DownloadRedirectHandler(request.HTTPRedirectHandler):
+    # Python 3.10's redirect_request does not accept 308 for GET.
+    http_error_308 = request.HTTPRedirectHandler.http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code == 308 and req.get_method() == "GET":
+            code = 307
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_download_opener = request.build_opener(_DownloadRedirectHandler())
 
 
 @dataclass(frozen=True)
@@ -97,22 +113,25 @@ class ModelLoader:
 
     def __init__(self, config: ModelResourceConfig) -> None:
         self.config = config
+        self._verified_file: tuple[Path, int, int] | None = None
 
     def resolve_existing(self) -> Path | None:
-        configured = self.config.local_path
-        if configured.exists():
-            return configured
-        candidates = self.find_candidates()
-        if len(candidates) == 1:
-            return candidates[0]
-        return None
+        return _select_existing_model(self.config.local_path, self.find_candidates)
 
     def ensure_model(self, progress: ProgressCallback | None = None) -> Path:
         existing = self.resolve_existing()
         if existing is not None:
-            verify_model_file(existing, min_size_bytes=self.config.min_size_bytes, sha256=self.config.sha256)
-            return existing
-        return download_model(self.config, progress=progress)
+            stat = existing.stat()
+            signature = (existing, stat.st_size, stat.st_mtime_ns)
+            if signature != self._verified_file:
+                sha256 = self.config.sha256 if existing.name.lower() == self.config.filename.lower() else ""
+                verify_model_file(existing, min_size_bytes=self.config.min_size_bytes, sha256=sha256)
+                self._verified_file = signature
+        else:
+            existing = download_model(self.config, progress=progress)
+            stat = existing.stat()
+            self._verified_file = (existing, stat.st_size, stat.st_mtime_ns)
+        return existing
 
     def find_candidates(self) -> list[Path]:
         return find_model_candidates(self.config)
@@ -124,6 +143,9 @@ def verify_model_file(path: Path, *, min_size_bytes: int, sha256: str = "") -> N
     size = path.stat().st_size
     if size < min_size_bytes:
         raise ValueError(f"model file is too small: {size} bytes")
+    with path.open("rb") as file:
+        if file.read(4) != b"GGUF":
+            raise ValueError("model file is missing the GGUF header")
     if sha256:
         digest = hashlib.sha256()
         with path.open("rb") as file:
@@ -138,38 +160,38 @@ def verify_model_file(path: Path, *, min_size_bytes: int, sha256: str = "") -> N
 def download_model(config: ModelResourceConfig, progress: ProgressCallback | None = None) -> Path:
     """Download the configured model into ``models/``.
 
-    Explicit ``sources`` are tried first.  If none are provided, the Hugging
-    Face ``repo_id + filename`` resolve URL is used.  GGUF files stay outside
+    Explicit ``sources`` are tried first, then the official Hugging Face
+    ``repo_id + filename`` resolve URL. GGUF files stay outside
     the repository history because ``models/`` is ignored.
     """
     sources = list(config.sources)
-    if not sources:
-        quoted_repo = "/".join(parse.quote(part, safe="") for part in config.repo_id.split("/"))
-        quoted_name = parse.quote(config.filename, safe="")
-        url = f"https://huggingface.co/{quoted_repo}/resolve/main/{quoted_name}?download=true"
+    quoted_repo = "/".join(parse.quote(part, safe="") for part in config.repo_id.split("/"))
+    quoted_name = parse.quote(config.filename, safe="")
+    url = f"https://huggingface.co/{quoted_repo}/resolve/main/{quoted_name}?download=true"
+    if all(source.url != url for source in sources):
         sources.append(ModelSource("huggingface", url))
     config.local_dir.mkdir(parents=True, exist_ok=True)
     target = config.local_path
     partial = target.with_suffix(target.suffix + ".part")
     if target.exists():
-        try:
-            verify_model_file(target, min_size_bytes=config.min_size_bytes, sha256=config.sha256)
-            return target
-        except Exception:
-            # Treat a tiny/corrupt final file as an interrupted download and
-            # move it to the resumable partial path instead of deleting bytes
-            # the user may already have fetched.
-            partial.unlink(missing_ok=True)
-            target.replace(partial)
+        verify_model_file(target, min_size_bytes=config.min_size_bytes, sha256=config.sha256)
+        return target
     errors: list[str] = []
     for source in sources:
         try:
+            logger.info("GGUF model: trying %s", source.name)
             _download_url_resumable(source.url, partial, progress=progress)
+            try:
+                verify_model_file(partial, min_size_bytes=config.min_size_bytes, sha256=config.sha256)
+            except ValueError:
+                partial.unlink(missing_ok=True)
+                raise
             partial.replace(target)
-            verify_model_file(target, min_size_bytes=config.min_size_bytes, sha256=config.sha256)
             return target
-        except Exception as exc:  # pragma: no cover - network depends on user env.
-            errors.append(f"{source.name}: {type(exc).__name__}: {exc}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            failure = f"{source.name}: {type(exc).__name__}: {exc}"
+            errors.append(failure)
+            logger.warning("GGUF model download failed at %s", failure)
     raise RuntimeError("all model download sources failed: " + " | ".join(errors))
 
 
@@ -188,20 +210,27 @@ def _download_url_resumable(
     """
     partial.parent.mkdir(parents=True, exist_ok=True)
     last_error: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
+    attempt = 0
+    while attempt < max_attempts:
         existing = partial.stat().st_size if partial.exists() else 0
         req = request.Request(url)
         if existing > 0:
-            req.add_header("Range", f"bytes={existing}-")
+            chunk_end = existing + 32 * 1024 * 1024 - 1
+            req.add_header("Range", f"bytes={existing}-{chunk_end}")
         try:
-            with request.urlopen(req, timeout=60) as response:
+            with _download_opener.open(req, timeout=20) as response:
                 status = getattr(response, "status", None)
-                total = _expected_total_bytes(response, existing)
                 # If the server ignores Range and sends 200 OK, restart cleanly
                 # to avoid appending a duplicate full file.
                 if existing > 0 and status == 200:
                     existing = 0
                     partial.unlink(missing_ok=True)
+                if status == 206:
+                    content_range = response.headers.get("Content-Range", "")
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+                    if match is None or int(match[1]) != existing:
+                        raise RuntimeError(f"unexpected download range: {content_range!r}")
+                total = _expected_total_bytes(response, existing)
                 mode = "ab" if existing > 0 else "wb"
                 done = existing
                 if progress:
@@ -223,13 +252,24 @@ def _download_url_resumable(
                         done += len(chunk)
                         if progress:
                             progress(done, total)
-                if total is None or partial.stat().st_size >= total:
+                if total is None or partial.stat().st_size == total:
                     return
+                if status == 206 and partial.stat().st_size == int(match[2]) + 1 < total:
+                    attempt = 0
+                    continue
                 raise IncompleteRead(partial.stat().st_size, total)
+        except error.HTTPError as exc:
+            if exc.code == 416 and existing:
+                if exc.headers and exc.headers.get("Content-Range") == f"bytes */{existing}":
+                    return
+                partial.unlink(missing_ok=True)
+            elif exc.code not in {408, 500, 502, 503, 504}:
+                raise
+            last_error = exc
         except (IncompleteRead, TimeoutError, error.URLError, OSError) as exc:
             last_error = exc
-            if attempt >= max_attempts:
-                break
+        attempt += 1
+        if attempt < max_attempts:
             time.sleep(min(2 ** (attempt - 1), 10))
     raise RuntimeError(f"download interrupted after {max_attempts} attempts: {last_error}")
 
@@ -266,17 +306,28 @@ def find_model_candidates(config: ModelResourceConfig) -> list[Path]:
     return candidates
 
 
+def _select_existing_model(configured: Path, find_candidates) -> Path | None:
+    if configured.is_file():
+        return configured
+    candidates = find_candidates()
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def model_status(config: ModelResourceConfig) -> dict[str, Any]:
     path = config.local_path
     partial = path.with_suffix(path.suffix + ".part")
-    exists = path.exists()
-    candidates = [str(item) for item in find_model_candidates(config)]
+    exists = path.is_file()
+    files = find_model_candidates(config)
+    candidates = [str(item) for item in files]
+    selected = _select_existing_model(path, lambda: files)
     return {
         "repo_id": config.repo_id,
         "filename": config.filename,
         "local_dir": str(config.local_dir),
         "local_path": str(path),
         "exists": exists,
+        "selected_model_path": str(selected) if selected else "",
+        "search_dirs": list(dict.fromkeys(map(str, (config.local_dir, *config.search_dirs)))),
         "partial_path": str(partial),
         "partial_exists": partial.exists(),
         "partial_size_bytes": partial.stat().st_size if partial.exists() else 0,

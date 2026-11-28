@@ -6,7 +6,7 @@
 Role4、ResourceManager、GameEventManager 均通过此对象读写。
 """
 import json
-import random as _random
+import random
 from .game_config import *
 from .npc_profiles import load_npc_profiles
 
@@ -62,23 +62,25 @@ class WorldState:
 
     # ========== 初始化 ==========
 
-    def init_from_npc_data(self, npc_data_path):
+    def init_from_npc_data(self, npc_data_path, *, stock_rng=None):
         """从 npc_data.json 初始化角色位置和库存"""
         profiles = load_npc_profiles(npc_data_path)
         with open(npc_data_path, encoding='utf-8') as f:
             data = json.load(f)
 
-        for npc in profiles.values():
+        stock_rng = stock_rng or random.SystemRandom()
+        npc_stocks = [NPC_INITIAL_STOCK[::(-1 if index % 2 else 1)] for index in range(len(profiles))]
+        stock_rng.shuffle(npc_stocks)
+        for npc, (food, water) in zip(profiles.values(), npc_stocks):
             aid = npc["id"]
             self.alive_agents.add(aid)
             location_id = npc.get("living_area", "residential")
             if location_id not in VALID_LOCATIONS:
                 raise ValueError(f"Invalid NPC initial location for {aid}: {location_id}")
             self.agent_positions[aid] = {"x": 0, "y": 0, "location_id": location_id}
-            # 每人开局随机 3~5 食物 / 3~5 淡水（GAME_INTRO 规则）
             self.private_inventory[aid] = {
-                "food": _random.randint(INIT_FOOD_MIN, INIT_FOOD_MAX),
-                "water": _random.randint(INIT_WATER_MIN, INIT_WATER_MAX),
+                "food": food,
+                "water": water,
             }
 
         player = data.get("player", {})
@@ -86,9 +88,10 @@ class WorldState:
             pid = player["id"]
             self.alive_agents.add(pid)
             self.agent_positions[pid] = {"x": 0, "y": 0, "location_id": "residential"}
+            food, water = stock_rng.choice((PLAYER_INITIAL_STOCK, PLAYER_INITIAL_STOCK[::-1]))
             self.private_inventory[pid] = {
-                "food": _random.randint(INIT_FOOD_MIN, INIT_FOOD_MAX),
-                "water": _random.randint(INIT_WATER_MIN, INIT_WATER_MAX),
+                "food": food,
+                "water": water,
             }
 
     # ========== 存活检查 ==========
@@ -222,33 +225,44 @@ class WorldState:
 
     # ========== 每日结算 ==========
 
+    def daily_consumption(self, agent_id: str) -> dict[str, int]:
+        if agent_id in self.shift_history.get(self.day, self.shift_agents):
+            return {"food": SHIFT_FOOD_PENALTY, "water": SHIFT_WATER_PENALTY}
+        return {"food": BASE_FOOD_PER_DAY, "water": BASE_WATER_PER_DAY}
+
     def apply_daily_consumption(self):
         """对所有存活角色扣除每日消耗，返回淘汰名单"""
         deaths = []
-        for aid in list(self.alive_agents):
+        for aid in sorted(self.alive_agents):
             inv = self.private_inventory.get(aid, {"food": 0, "water": 0})
-            need_food = SHIFT_FOOD_PENALTY if aid in self.shift_agents else BASE_FOOD_PER_DAY
-            need_water = SHIFT_WATER_PENALTY if aid in self.shift_agents else BASE_WATER_PER_DAY
+            cost = self.daily_consumption(aid)
+            need_food, need_water = cost["food"], cost["water"]
 
             if inv["food"] < need_food:
-                self.kill_agent(aid, "starvation")
                 deaths.append({"agent_id": aid, "cause": "starvation"})
             elif inv["water"] < need_water:
-                self.kill_agent(aid, "dehydration")
                 deaths.append({"agent_id": aid, "cause": "dehydration"})
             else:
                 inv["food"] -= need_food
                 inv["water"] -= need_water
+        self.kill_agents(deaths)
         return deaths
 
     def kill_agent(self, agent_id, cause):
-        """淘汰一个角色"""
-        if agent_id in self.alive_agents:
-            self.alive_agents.discard(agent_id)
+        self.kill_agents([{"agent_id": agent_id, "cause": cause}])
+
+    def kill_agents(self, deaths):
+        """淘汰角色并清空其物资。"""
+        for death in deaths:
+            agent_id = death["agent_id"]
+            if agent_id not in self.alive_agents:
+                continue
+            self.alive_agents.remove(agent_id)
             self.dead_agents.add(agent_id)
+            self.set_private_inventory(agent_id, 0, 0)
             self.death_log.append({
                 "agent_id": agent_id,
-                "cause": cause,
+                "cause": death["cause"],
                 "day": self.day,
                 "timestamp": self.global_step,
             })

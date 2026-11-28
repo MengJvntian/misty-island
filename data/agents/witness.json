@@ -1,7 +1,0 @@
-{
-  "npc_id": "npc_witness",
-  "abilities": ["talk", "move", "inspect", "wait"],
-  "values": ["生存", "互相帮助"],
-  "initial_state": {"task_state": "surviving", "energy": 0.75, "health": 1.0, "emotions": {"joy": 0.05, "sadness": 0.05, "anger": 0.0, "fear": 0.35}, "relationships": {"player": {"trust": 0.35, "suspicion": 0.15, "affinity": 0.4}}},
-  "goals": [{"goal_id": "survive_day", "description": "学习生存并活到下一天", "base_priority": 0.9}]
-}

@@ -12,6 +12,10 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Protocol
+import json
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .downloader import DEFAULT_MODEL_CONFIG, ModelResourceConfig, model_status
 from .llama_engine import LlamaCppEngine
@@ -41,6 +45,7 @@ PROJECT_ENV_KEYS = {
     "LLM_MAX_CONCURRENCY",
     "LLM_TIMEOUT_SECONDS",
 }
+API_ENV_KEYS = {"LLM_PROVIDER", "OPENAI_API_KEY", "OPENAI_API_BASE", "OPENAI_CHAT_MODEL"}
 
 
 class ChatClient(Protocol):
@@ -123,6 +128,7 @@ class LLMConfig:
 
     def resource_config(self) -> ModelResourceConfig:
         base = ModelResourceConfig.from_file(self.model_config_path)
+        same_model = self.repo_id == base.repo_id and self.filename == base.filename
         return ModelResourceConfig(
             repo_id=self.repo_id,
             filename=self.filename,
@@ -130,8 +136,8 @@ class LLMConfig:
             local_dir=self.model_dir,
             search_dirs=self.search_dirs,
             min_size_bytes=base.min_size_bytes,
-            sha256=base.sha256,
-            sources=base.sources,
+            sha256=base.sha256 if same_model else "",
+            sources=base.sources if same_model else (),
         )
 
     def runtime_config(self) -> LlamaCppRuntimeConfig:
@@ -146,6 +152,46 @@ class LLMConfig:
         )
 
 
+class _NoAPIRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class CompatibleChatAPI:
+    def __init__(self, base, key, model, timeout=30):
+        url = urlsplit(base)
+        if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError("请输入有效的 API Base URL")
+        if not key or not model:
+            raise ValueError("API 模式需要 API Key 和模型 ID")
+        self.endpoint = base.rstrip("/")
+        if not self.endpoint.endswith("/chat/completions"):
+            self.endpoint += "/chat/completions"
+        self.key, self.model, self.timeout = key, model, timeout
+        self._opener = build_opener(_NoAPIRedirects())
+
+    def chat(self, messages, *, json_mode, temperature, timeout_seconds=None, max_tokens=None, grammar=None):
+        payload = {"model": self.model, "messages": messages, "temperature": temperature}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        request = Request(self.endpoint, data=json.dumps(payload).encode("utf-8"), headers={
+            "Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
+        })
+        try:
+            with self._opener.open(request, timeout=timeout_seconds or self.timeout) as response:
+                data = json.load(response)
+            content = data["choices"][0]["message"]["content"]
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("empty content")
+            return content
+        except HTTPError as exc:
+            raise RuntimeError(f"模型 API 返回 HTTP {exc.code}") from None
+        except (URLError, TimeoutError):
+            raise RuntimeError("模型 API 连接失败或超时") from None
+        except (ValueError, TypeError, IndexError, KeyError):
+            raise RuntimeError("模型 API 返回了无效的聊天响应") from None
+
+
 class LLMManager:
     def __init__(
         self,
@@ -154,6 +200,19 @@ class LLMManager:
         engine: Any | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
+        self.provider = "local"
+        if config is None and engine is None:
+            _load_project_env(keys=PROJECT_ENV_KEYS | API_ENV_KEYS)
+            self.provider = os.environ.get("LLM_PROVIDER", "local").strip().lower() or "local"
+        if self.provider not in {"local", "api"}:
+            raise ValueError("LLM_PROVIDER 必须为 local 或 api")
+        if self.provider == "api":
+            self.config = LLMConfig(timeout_seconds=_env_int("LLM_TIMEOUT_SECONDS", 30, 5, 600))
+            self._engine = CompatibleChatAPI(
+                os.environ.get("OPENAI_API_BASE", "").strip(), os.environ.get("OPENAI_API_KEY", "").strip(),
+                os.environ.get("OPENAI_CHAT_MODEL", "").strip(), self.config.timeout_seconds,
+            )
+            return
         self.config = config or LLMConfig.from_env()
         self._logger = logger or logging.getLogger("game.llm")
         self._engine = engine or LlamaCppEngine(
@@ -169,12 +228,22 @@ class LLMManager:
             logger=self._logger,
         )
 
-    def chat(self, messages: list[dict[str, str]], *, json_mode: bool | None = None, temperature: float | None = None) -> str:
+    def chat(self, messages: list[dict[str, str]], *, json_mode: bool | None = None,
+             temperature: float | None = None, timeout_seconds: float | None = None,
+             max_tokens: int | None = None, grammar: str | None = None) -> str:
         effective_json = self.config.json_mode if json_mode is None else json_mode
+        limits = {}
+        if timeout_seconds is not None:
+            limits["timeout_seconds"] = timeout_seconds
+        if max_tokens is not None:
+            limits["max_tokens"] = max_tokens
+        if grammar is not None:
+            limits["grammar"] = grammar
         return self._engine.chat(
             messages,
             json_mode=effective_json,
             temperature=temperature if temperature is not None else 0.2,
+            **limits,
         )
 
     def generate(
@@ -195,6 +264,8 @@ class LLMManager:
         )
 
     def model_status(self) -> dict[str, Any]:
+        if self.provider == "api":
+            return {"provider": "api", "model": self._engine.model}
         status = model_status(self.config.resource_config())
         if hasattr(self._engine, "status"):
             status.update(self._engine.status())
@@ -215,7 +286,7 @@ class LLMManager:
         return self.model_status()
 
 
-def _load_project_env(path: str | Path | None = None) -> None:
+def _load_project_env(path: str | Path | None = None, *, keys=PROJECT_ENV_KEYS) -> None:
     env_path = Path(path) if path is not None else Path(__file__).resolve().parents[2] / ".env"
     if not env_path.is_file():
         return
@@ -225,7 +296,7 @@ def _load_project_env(path: str | Path | None = None) -> None:
             continue
         key, value = stripped.split("=", 1)
         key = key.strip()
-        if key not in PROJECT_ENV_KEYS or key in os.environ:
+        if key not in keys or key in os.environ:
             continue
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:

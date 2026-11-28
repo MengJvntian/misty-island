@@ -141,7 +141,7 @@
     </div>
 
     <aside class="panel">
-      <h2>地点信息</h2>
+      <h2>地点信息 <small id="map-time" style="font-weight:normal">· 白天</small></h2>
       <div id="place-info" class="place-info"></div>
       <h3>快速定位</h3>
       <div id="legend" class="legend"></div>
@@ -171,8 +171,8 @@ const zones = {
     name: "补给广场",
     color: "#d9b66f",
     rect: [18, 3, 9, 6],
-    description: "公共食物、淡水和交易资源集中地。",
-    actions: "领取补给、调查、交易"
+    description: "白天谈判和交易的地点，所有库存归个人。",
+    actions: "私聊、调查、交易"
   },
   fog: {
     name: "毒雾区",
@@ -192,9 +192,16 @@ const zones = {
 
 const info = document.getElementById("place-info");
 const legend = document.getElementById("legend");
+const mapTime = document.getElementById("map-time");
 let selected = "residential";
 let waterFrame = 0;
 let liveCharacters = [];
+let isNight = false;
+let fogOpen = true;
+const nightLayer = document.createElement("canvas");
+nightLayer.width = canvas.width;
+nightLayer.height = canvas.height;
+const nightCtx = nightLayer.getContext("2d");
 
 function hash(x, y) {
   return Math.abs((x * 73856093) ^ (y * 19349663));
@@ -539,9 +546,10 @@ function drawLabels() {
     const [x, y, w, h] = zone.rect;
     const cx = (x + w / 2) * TILE;
     const cy = (y + h - 0.4) * TILE;
-    ctx.fillStyle = "#fffbe8";
+    const darkLabel = isNight && !canEnterZone(id);
+    ctx.fillStyle = darkLabel ? "#17213a" : "#fffbe8";
     ctx.fillRect(cx - 28, cy - 6, 56, 12);
-    ctx.fillStyle = selected === id ? "#9d3f31" : "#29463a";
+    ctx.fillStyle = darkLabel ? "#b9c5db" : selected === id ? "#9d3f31" : "#29463a";
     ctx.fillText(zone.name, cx, cy);
   }
 }
@@ -579,6 +587,35 @@ function drawLiveCharacters() {
   });
 }
 
+function canEnterZone(id) {
+  return id !== "fog" || (fogOpen && !isNight);
+}
+
+function updateNightLayer() {
+  nightCtx.clearRect(0, 0, nightLayer.width, nightLayer.height);
+  nightCtx.save();
+  nightCtx.fillStyle = "rgba(8, 14, 43, 0.85)";
+  nightCtx.fillRect(0, 0, nightLayer.width, nightLayer.height);
+  // Cut a soft elliptical opening in the darkness at each accessible zone.
+  nightCtx.globalCompositeOperation = "destination-out";
+  for (const [id, zone] of Object.entries(zones)) {
+    if (!canEnterZone(id)) continue;
+    const [x, y, width, height] = zone.rect;
+    nightCtx.save();
+    nightCtx.translate((x + width / 2) * TILE, (y + height / 2) * TILE);
+    nightCtx.scale(width * TILE / 2, height * TILE / 2);
+    const light = nightCtx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    light.addColorStop(0, "rgba(0, 0, 0, 0.98)");
+    light.addColorStop(0.25, "rgba(0, 0, 0, 0.89)");
+    light.addColorStop(0.6, "rgba(0, 0, 0, 0.45)");
+    light.addColorStop(1, "rgba(0, 0, 0, 0)");
+    nightCtx.fillStyle = light;
+    nightCtx.fillRect(-1, -1, 2, 2);
+    nightCtx.restore();
+  }
+  nightCtx.restore();
+}
+
 function draw() {
   drawWater();
   drawIsland();
@@ -588,8 +625,9 @@ function draw() {
   drawForest();
   drawObjects();
   drawLiveCharacters();
-  drawLabels();
   drawSelection();
+  if (isNight) ctx.drawImage(nightLayer, 0, 0);
+  drawLabels();
 }
 
 function selectZone(id) {
@@ -622,9 +660,14 @@ canvas.addEventListener("click", event => {
 });
 
 window.addEventListener("message", event => {
-  if (!event.data || event.data.type !== "role4-state") return;
+  if (event.origin !== location.origin || event.source !== parent || event.data?.type !== "role4-state") return;
   liveCharacters = Array.isArray(event.data.characters) ? event.data.characters : [];
-  draw();
+  const wasNight = isNight;
+  isNight = event.data.timeOfDay === "night";
+  fogOpen = event.data.fogOpen !== false;
+  if (isNight && !wasNight) updateNightLayer();
+  mapTime.textContent = isNight ? "· 夜晚" : "· 白天";
+  selectZone(selected);
 });
 
 buildLegend();

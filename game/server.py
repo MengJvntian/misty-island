@@ -12,14 +12,19 @@ WorldAPI.
 from __future__ import annotations
 
 import json
+from hashlib import sha256
+from copy import deepcopy
 import logging
 import mimetypes
 import os
 import random
+import re
+from time import monotonic, time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import combinations
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any
 from uuid import uuid4
 
@@ -28,7 +33,12 @@ FRONTEND_ROOT = ROOT / "frontend"
 from game.agents import Plan, PlanStep
 from game.agents.models import AgentConfig, AgentState, Goal, Persona
 from game.agents.plan_validator import PlanValidator
-from game.llm import LLMManager
+from game.llm import LLMConfig, LLMManager
+from game.llm.dialogue import build_chat_messages, strip_speaker_prefix, validate_dialogue_reply
+from game.world.game_config import (
+    BASE_FOOD_PER_DAY, BASE_WATER_PER_DAY, ESCAPE_SLOTS, MAX_EXILE_NOMINATIONS, SHIFT_COUNT,
+    TOTAL_DAYS,
+)
 from game.world.unified_api import TalkValidationError, WorldAPI
 from game.world.npc_profiles import load_npc_profiles, npc_display_name
 
@@ -44,13 +54,33 @@ class _LLMLogWrapper:
     def __getattr__(self, name: str):
         return getattr(self._inner, name)
 
+    def chat(self, messages, *, json_mode=None, temperature=None, timeout_seconds=None, grammar=None):
+        chat = getattr(self._inner, "chat", None)
+        if chat is None:
+            history = "\n".join(f"{part['role']}：{part['content']}" for part in messages[1:-1])
+            latest = messages[-1]["content"]
+            user = f"【最近对话】\n{history}\n\n【玩家最新一句】\n{latest}" if history else latest
+            return self.generate(messages[0]["content"], user, json_mode=json_mode, temperature=temperature)
+        kwargs = {"json_mode": json_mode, "temperature": temperature}
+        if isinstance(self._inner, LLMManager):
+            kwargs.update(timeout_seconds=timeout_seconds, max_tokens=160)
+            if grammar is not None:
+                kwargs["grammar"] = grammar
+        return self._logged_call(messages[0]["content"], messages[-1]["content"], json_mode,
+                                 temperature, lambda: chat(messages, **kwargs), messages)
+
     def generate(self, system_prompt: str, user_prompt: str, *, json_mode=None, temperature=None):
-        import time as _t, traceback as _tb
-        started = _t.time()
+        return self._logged_call(system_prompt, user_prompt, json_mode, temperature,
+            lambda: self._inner.generate(system_prompt, user_prompt, json_mode=json_mode, temperature=temperature))
+
+    def _logged_call(self, system_prompt, user_prompt, json_mode, temperature, call, messages=None):
+        started = monotonic()
         entry = {
-            "ts": started,
+            "ts": time(),
+            "source": "offline" if isinstance(self._inner, SafeFallbackClient) else "client",
             "system_prompt": system_prompt,
             "user_prompt": user_prompt,
+            "messages": messages,
             "json_mode": json_mode,
             "temperature": temperature,
             "reply": "",
@@ -58,19 +88,15 @@ class _LLMLogWrapper:
             "error": "",
         }
         try:
-            out = self._inner.generate(system_prompt, user_prompt, json_mode=json_mode, temperature=temperature)
+            out = call()
             entry["reply"] = out or ""
             return out
         except Exception as exc:
             entry["error"] = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            entry["elapsed_ms"] = int((_t.time() - started) * 1000)
-            log = getattr(self._host, "_llm_log", None)
-            if log is not None:
-                log.append(entry)
-                if len(log) > getattr(self._host, "_llm_log_max", 200):
-                    del log[: len(log) - self._host._llm_log_max]
+            entry["elapsed_ms"] = int((monotonic() - started) * 1000)
+            self._host._record_llm_call(entry)
 
 
 class SafeFallbackClient:
@@ -135,9 +161,15 @@ class GameService:
 
     SNAPSHOT_VERSION = "role4-local-runtime.v2"
     ROUND1_REQUIRED_TALKS = 1
-    ROUND2_MAX_OVERHEARS = 0  # 0 = 不限次数（GAME_INTRO 已改为可自由偷听所有组）
+    NPC_BETRAYAL_THRESHOLDS = {
+        "npc_doctor": 0.15, "npc_mayor": 0.43, "npc_witness": 0.07, "npc_04": 0.14,
+        "npc_05": 0.34, "npc_06": 0.12, "npc_07": 0.21, "npc_08": 0.30,
+    }
+    ROUND2_MAX_OVERHEARS = 2
+    PHASE_RESCUE = "rescue_vote"
+    PHASE_ENDED = "game_ended"
+    PHASE_NIGHT_SETTLE = "night_settle"
     ROUND2_MAX_NEGOTIATION_ROUNDS = 1
-    ROUND2_MAX_GROUPS = 8  # 第二回合最多生成 8 组 NPC 对话
     PHASE_ROUND1_CHAT = "round_1_chat"
     PHASE_ROUND2_ENTRY = "round_2_entry"
     _PHASES_BY_ROUND = {
@@ -167,12 +199,15 @@ class GameService:
         self._chat_client = _LLMLogWrapper(client, self)
         self._llm_log: list[dict] = []
         self._llm_log_max = 200
+        self._llm_log_lock = Lock()
+        self._loaded_llm_log_path = None
         self._npc_data_path = ROOT / "game" / "world" / "npc_data.json"
         self._dev_overrides_path = ROOT / "runtime" / "dev_overrides.json"
         self._load_npc_profiles()
         self._load_dev_overrides()
         self.validator = PlanValidator()
         self._lock = RLock()
+        self._round2_generation_lock = Lock()
         self.snapshot_path = Path(os.environ.get(
             "ROLE4_SNAPSHOT_PATH", str(ROOT / "runtime" / "game_snapshot.json")
         ))
@@ -181,7 +216,7 @@ class GameService:
         self._game_instance_id = uuid4().hex
         self._initialize_runtime()
 
-    def _initialize_runtime(self, skip_tutorial: bool = False) -> None:
+    def _initialize_runtime(self) -> None:
         """Create one clean, self-contained five-day game runtime."""
         world_api = WorldAPI(str(self._npc_data_path))
         # WorldState owns live positions and survival state. It must be built
@@ -194,6 +229,7 @@ class GameService:
         self._daily_settled_days: set[int] = set()
         self._exile_settled_days: set[int] = set()
         self._escape_settled = False
+        self._round1_skipped_day = None
         # Every game has its own player/NPC and NPC/NPC chat history.
         self._chat_log: list[dict[str, Any]] = []
         self._chat_seq = 0
@@ -207,6 +243,7 @@ class GameService:
         self._round2_promised_npcs: set[str] = set()
         self._round2_failed_contacts: dict[str, set[str]] = {}
         self._round2_actor_queue: list[str] = []
+        self._round2_processed_actors: set[str] = set()
         self._round2_negotiation_round = 1
         self._round2_forced_queue: list[dict[str, Any]] = []
         self._round2_attempts = 0
@@ -215,7 +252,7 @@ class GameService:
         self._round2_actor_appearance: dict[str, int] = {}
         self._round2_pair_count: dict[tuple[str, str], int] = {}
         self._reset_round3_state(day=1)
-        self._game_progress = self._default_game_progress(skip_tutorial)
+        self._game_progress = self._default_game_progress()
         self._flow = self._default_flow()
 
     def _reset_round2_state(self, day: int | None = None) -> None:
@@ -230,6 +267,7 @@ class GameService:
         self._round2_promised_npcs = set()
         self._round2_failed_contacts: dict[str, set[str]] = {}
         self._round2_actor_queue: list[str] = []
+        self._round2_processed_actors: set[str] = set()
         self._round2_negotiation_round = 1
         self._round2_forced_queue: list[dict[str, Any]] = []
         self._round2_attempts = 0
@@ -243,6 +281,7 @@ class GameService:
     def _reset_round3_state(self, day: int | None = None) -> None:
         self._round3_group_chat_messages: list[dict[str, Any]] = []
         self._round3_pending_invites: dict[str, dict[str, Any]] = {}
+        self._round3_deciding: set[tuple[str, str]] = set()
         self._round3_teams: list[dict[str, Any]] = []
         self._round3_msg_seq = 0
         self._round3_day: int | None = int(day) if day is not None else None
@@ -273,7 +312,10 @@ class GameService:
             raise ValueError("flow.day must be a positive integer")
         if isinstance(round_number, bool) or not isinstance(round_number, int) or round_number not in self._PHASES_BY_ROUND:
             raise ValueError("flow.round is not supported")
-        if phase != self._PHASES_BY_ROUND[round_number]:
+        special = (phase == self.PHASE_RESCUE and day == TOTAL_DAYS and round_number == 1
+                   or phase == self.PHASE_ENDED
+                   or phase == self.PHASE_NIGHT_SETTLE and round_number == 4)
+        if not special and phase != self._PHASES_BY_ROUND[round_number]:
             raise ValueError("flow.phase does not match flow.round")
         return {"day": day, "round": round_number, "phase": phase}
 
@@ -295,13 +337,13 @@ class GameService:
             "phase": self._PHASES_BY_ROUND[progress["current_round"]],
         })
 
-    def _default_game_progress(self, skip_tutorial: bool = False) -> dict[str, Any]:
+    def _default_game_progress(self) -> dict[str, Any]:
         return {
             "current_round": 1,
             "round_completed": [False, False, False, False],
             "talked_npc_ids": [],
             "asked_presets": {},
-            "presets_hidden": bool(skip_tutorial),
+            "presets_hidden": False,
             "round4": {
                 "day": None,
                 "voted": False,
@@ -328,7 +370,6 @@ class GameService:
         progress: Any,
         *,
         trusted_talked_npc_ids: set[str] | None = None,
-        enforce_round1: bool = False,
     ) -> dict[str, Any]:
         """Validate and normalize the small, game-rule-relevant UI flow state."""
         if not isinstance(progress, dict):
@@ -381,8 +422,8 @@ class GameService:
         if not isinstance(duty, list) or len(duty) > 3 or not all(isinstance(item, str) and item in actor_ids for item in duty):
             raise ValueError("round4.duty must contain at most three known character IDs")
         volunteers = round4["volunteers"]
-        if not isinstance(volunteers, list) or not all(isinstance(item, str) and item in npc_ids for item in volunteers):
-            raise ValueError("round4.volunteers must contain known NPC IDs")
+        if not isinstance(volunteers, list) or not all(isinstance(item, str) and item in actor_ids for item in volunteers):
+            raise ValueError("round4.volunteers must contain known character IDs")
         vote_results = round4["duty_vote_results"]
         if not isinstance(vote_results, dict) or not all(isinstance(key, str) and key in actor_ids and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100 for key, value in vote_results.items()):
             raise ValueError("round4.duty_vote_results must map known IDs to vote counts")
@@ -415,10 +456,8 @@ class GameService:
         if not trusted_talked.issubset(npc_ids):
             raise ValueError("game_progress contains untrusted NPC talk records")
         normalized["talked_npc_ids"] = sorted(trusted_talked)
-        round1_complete = len(trusted_talked) >= self.ROUND1_REQUIRED_TALKS
+        round1_complete = current_round >= 2 or len(trusted_talked) >= self.ROUND1_REQUIRED_TALKS
         normalized["round_completed"][0] = round1_complete
-        if enforce_round1 and current_round >= 2 and not round1_complete:
-            raise RoundNotCompletedError("完成至少一次 NPC 对话后才能进入下一回合")
         return normalized
 
     def _talked_npc_ids_from_chat_log(self, chat_log: Any) -> set[str]:
@@ -457,84 +496,79 @@ class GameService:
             normalized = self._normalize_game_progress(
                 progress,
                 trusted_talked_npc_ids=trusted_talked,
-                enforce_round1=False,
             )
             authoritative_fields = ("current_round", "round_completed", "talked_npc_ids")
             if any(normalized[field] != self._game_progress[field] for field in authoritative_fields):
                 raise AuthoritativeProgressError("客户端不能修改权威回合进度")
+            for npc_id, answered in self._game_progress["asked_presets"].items():
+                saved_ids = [item for item in answered if item.startswith("preset:")]
+                if saved_ids:
+                    incoming = normalized["asked_presets"].get(npc_id, [])
+                    normalized["asked_presets"][npc_id] = list(dict.fromkeys([*incoming, *saved_ids]))
+            if self._flow["round"] == 4:
+                normalized["round4"] = self._game_progress["round4"]
             self._game_progress = normalized
             return json.loads(json.dumps(normalized))
 
     def force_skip_round(self, game_instance_id: str | None = None) -> dict[str, Any]:
         """强制跳过当前回合（任何回合可用）。
-        R1: 免除必须聊过 NPC 的门槛；
+        R1: 结束可选的私聊阶段；
         R2: 直接标 complete；
         R3: 先把所有落单幸存者塞进 2 人队/skipped，再标 complete；
         R4: 无效（Round 4 有自己的结算 → 请用每日结算按钮）。
         推进逻辑复用 advance_game。"""
         with self._lock:
             self._validate_game_instance(game_instance_id)
+            self._require_phase("跳过", *list(self._PHASES_BY_ROUND.values())[:3])
             current_round = int(self._flow["round"])
-            if current_round == 1:
-                # 允许绕过"至少聊 1 次 NPC"的门槛
-                self._game_progress["round_completed"][0] = True
-                # 塞一个占位 talked_npc_id，避免 advance_game 门槛
-                if not self._game_progress["talked_npc_ids"]:
-                    ids = list(self._NPC_PROFILES.keys())
-                    if ids:
-                        self._game_progress["talked_npc_ids"].append(ids[0])
-            elif current_round == 2:
+            if current_round == 2:
                 self._round2_complete = True
                 self._round2_conversation_started = True
             elif current_round == 3:
-                # 强制收尾：把所有未组队者塞入现有 2 人队或标 skipped
-                try:
-                    self._round3_force_finalized = True
-                    self._round3_force_settle_remaining()
-                except Exception:
-                    pass
+                return self.force_start_gather(game_instance_id)
             elif current_round == 4:
                 raise ValueError("第四回合请使用每日结算按钮，无法用跳过")
         # 在锁外调用 advance_game
         return self.advance_game(game_instance_id)
 
-    def force_start_gather(self, game_instance_id: str | None = None) -> dict[str, Any]:
-        """Round 3 半途：把当前未组队的幸存者直接标为 skipped（无收益），
-        允许已组队的成员立刻开始搜集。玩家如果未组队也会被跳过。"""
+    def force_start_gather(self, game_instance_id: str | None = None, *, day=None,
+                           allow_player_reassign=False, expected_roster=None) -> dict[str, Any]:
+        """Complete outstanding team assignments without submitting the player's choice."""
         with self._lock:
-            self._validate_game_instance(game_instance_id)
-            self._require_phase("Round 3 强制开始搜集", self._PHASES_BY_ROUND[3])
-            leftover = self._round3_survivors_without_team()
-            for aid in leftover:
-                self._round3_skipped.add(aid)
-                nm = self._round3_agent_display_name(aid)
-                self._round3_append_message(
-                    sender_id="system", kind="system",
-                    content=(f"{nm} 未能加入任何队伍，玩家已开启搜集阶段，本回合无收益。"
-                             if aid != "player"
-                             else "你未能加入任何队伍，本回合被跳过搜集。"),
-                    extra={"skipped_agent": aid, "manual_force": True},
-                )
-            # 作废所有 pending 邀请
-            for inv in self._round3_pending_invites.values():
-                if inv.get("status") == "pending":
-                    inv["status"] = "cancelled"
+            self._require_team_context(game_instance_id, day)
+            if expected_roster is not None and expected_roster != self._round3_roster():
+                raise ValueError("队伍名单刚刚有变化，请刷新确认后再补队")
+            self._round3_force_settle_remaining(allow_player_reassign=allow_player_reassign)
             self._round3_force_finalized = True
-            return self._round3_public_payload()
+            self._autosave_snapshot_quietly()
+            return {**self._round3_public_payload(), "flow": self._flow_state(),
+                    "progress": self.get_game_progress()}
+
+    def _round3_roster(self):
+        return [list(team["members"]) for team in self._round3_teams]
+
+    def preview_gather_roster(self, game_instance_id, day):
+        with self._lock:
+            self._require_team_context(game_instance_id, day)
+            planned, _ = self._plan_gather_roster(allow_player_reassign=True)
+            return {"current": self._round3_roster(), "planned": [team["members"] for team in planned]}
 
     def advance_game(self, game_instance_id: str | None = None) -> dict[str, Any]:
         """Atomically advance the local four-round day flow."""
         with self._lock:
             self._validate_game_instance(game_instance_id)
+            if self._flow["phase"] in {self.PHASE_RESCUE, self.PHASE_ENDED}:
+                raise PhaseError("INVALID_ROUND_TRANSITION", "当前已进入救援或结局")
             current_round = int(self._flow["round"])
             if current_round == 1:
                 if self._flow["phase"] != self.PHASE_ROUND1_CHAT:
                     raise PhaseError("INVALID_ROUND_TRANSITION", "当前回合不能继续推进")
-                if not self._game_progress["round_completed"][0] or len(self._game_progress["talked_npc_ids"]) < self.ROUND1_REQUIRED_TALKS:
-                    raise RoundNotCompletedError("完成至少一次 NPC 对话后才能进入下一回合")
+                self._run_npc_supply_trades()
+                self._game_progress["round_completed"][0] = True
             elif current_round == 2:
                 if self._flow["phase"] != self.PHASE_ROUND2_ENTRY:
                     raise PhaseError("INVALID_ROUND_TRANSITION", "当前回合不能继续推进")
+                self._ensure_round2_state_for_current_day()
                 if not self._round2_complete:
                     raise RoundNotCompletedError("NPC 对话组全部生成后，才能结束第二回合")
                 self._game_progress["round_completed"][1] = True
@@ -542,6 +576,10 @@ class GameService:
                 if not self._round3_all_survivors_in_team():
                     missing = self._round3_survivors_without_team()
                     raise RoundNotCompletedError(f"还有 {len(missing)} 名幸存者未组队")
+                if not self._round3_gather_completed:
+                    if any("player" in team["members"] for team in self._round3_teams):
+                        raise RoundNotCompletedError("请先选择合作或背叛并完成搜集")
+                    self._settle_confirmed_teams()
                 self._game_progress["round_completed"][2] = True
             else:
                 raise PhaseError("INVALID_ROUND_TRANSITION", "当前回合不能继续推进")
@@ -556,23 +594,32 @@ class GameService:
                 self._reset_round2_state(self._flow["day"])
             if next_round == 3:
                 self._reset_round3_state(self._flow["day"])
+            if next_round == 4:
+                self._game_progress["round4"] = self._default_game_progress()["round4"]
+                self._game_progress["round4"]["day"] = self._flow["day"]
+                self.world_api.set_time_of_day("night")
+                for actor in self.world_api.alive_agents:
+                    self.world_api.set_position(actor, 0, 0, "campfire")
+                self._resolve_night_watch_roster()
+            self._autosave_snapshot_quietly()
             return {"ok": True, "progress": self.get_game_progress(), "flow": self._flow_state()}
 
-    def reset_game(self, skip_tutorial: bool = False) -> dict[str, Any]:
+    def reset_game(self) -> dict[str, Any]:
         """Discard all runtime state and start a brand-new game."""
         with self._lock:
-            self._initialize_runtime(skip_tutorial)
+            self._initialize_runtime()
             self._game_instance_id = uuid4().hex
             self._session_active = True
             return self.public_state()
 
     def game_status(self) -> dict[str, Any]:
-        """Return whether the in-memory game may be continued without mutation."""
+        """Report available resume sources without changing the current game."""
         with self._lock:
             return {
                 "ok": True,
                 "session": {
                     "active": self._session_active,
+                    "has_local_save": any(path.is_file() for path in self._snapshot_candidates()),
                     "game_instance_id": self._game_instance_id,
                 },
                 "flow": self._flow_state(),
@@ -589,13 +636,26 @@ class GameService:
             "game_instance_id": self._game_instance_id,
         }
         state["flow"] = self._flow_state()
+        if self._flow["round"] == 4:
+            state["night"] = self.night_status()
+        if self._flow["phase"] in {self.PHASE_RESCUE, self.PHASE_ENDED}:
+            ws = self.world_api.world_state
+            state["rescue"] = {
+                "slots": ESCAPE_SLOTS,
+                "player_votes": [vote["target"] for vote in ws.escape_votes if vote["voter"] == "player"],
+                "escaped": list(ws.escaped_agents),
+                "left_behind": sorted(set(ws.alive_agents) - set(ws.escaped_agents)) if self._flow["phase"] == self.PHASE_ENDED else [],
+                "tally": {actor: sum(v["target"] == actor for v in ws.escape_votes)
+                          for actor in sorted(ws.alive_agents)} if self._escape_settled else {},
+            }
+            if self._flow["phase"] == self.PHASE_ENDED:
+                state["ending"] = self._ending_summary()
         for character in state.get("characters", []):
             agent_id = character.get("id")
             profile = self._NPC_PROFILES.get(agent_id)
             if profile:
                 character["name"] = npc_display_name(profile)
                 character["role"] = profile["role"]
-                character["background"] = profile["backstory"]
                 character["age"] = profile.get("age")
                 character["gender"] = profile.get("gender", "")
             # 玩家 profile 也补 age/role/gender 给前端展示
@@ -626,12 +686,65 @@ class GameService:
                 }
         return state
 
+    def _ending_summary(self):
+        ws = self.world_api.world_state
+        death = next((entry for entry in reversed(ws.death_log) if entry["agent_id"] == "player"), None)
+        if "player" in ws.escaped_agents:
+            outcome = "escaped"
+        elif death or "player" in ws.dead_agents:
+            outcome = "exiled" if death and death["cause"] == "exiled" else "dead"
+        elif self._escape_settled:
+            outcome = "left_behind"
+        else:
+            outcome = "insufficient_watch"
+        day = ws.day if self._escape_settled or self._flow["round"] == 4 else max(1, ws.day - 1)
+        return {"outcome": outcome, "day": death["day"] if death else day,
+                "cause": death["cause"] if death else None}
+
+    @property
+    def _ending_collection_path(self):
+        return self.snapshot_path.with_name(self.snapshot_path.name + ".endings.json")
+
+    def ending_collection(self):
+        with self._lock:
+            try:
+                collection = json.loads(self._ending_collection_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return {}
+            if not isinstance(collection, dict):
+                raise ValueError("结局图鉴记录格式无效")
+            legacy = collection.pop("no_rescue", None)
+            if legacy is not None and "insufficient_watch" not in collection:
+                collection["insufficient_watch"] = {**legacy, "outcome": "insufficient_watch"}
+            return collection
+
+    def _unlock_current_ending(self):
+        if self._flow["phase"] != self.PHASE_ENDED:
+            return
+        try:
+            ending = self._ending_summary()
+            collection = self.ending_collection()
+            if ending["outcome"] in collection:
+                return
+            collection[ending["outcome"]] = ending
+            path = self._ending_collection_path
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(collection, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        except (OSError, ValueError):
+            logging.getLogger("game.snapshot").exception("could not record ending unlock")
+
     def events(self, limit: int = 50) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 200))
+        private = {"talk_response", "overheard", "npc_dialogue", "trade_result", "propose_trade",
+                   "reject_trade", "choose_cooperate", "choose_betray", "team_result"}
+        events = (e.payload.get("event", e.payload)
+                  for e in self.adapter.event_bus.history("game_event.handled"))
         return [
-            envelope.payload.get("event", envelope.payload)
-            for envelope in self.adapter.event_bus.history("game_event.handled")[-limit:]
-        ]
+            dict(event, payload={}) if event.get("event_type") == "talk" else event
+            for event in events if event.get("event_type") not in private
+            and (event.get("payload") or {}).get("visibility") not in {"private", "overheard"}
+        ][-limit:]
 
     def submit_action(self, payload: dict[str, Any]) -> dict[str, Any]:
         request_id = payload.get("request_id")
@@ -649,11 +762,22 @@ class GameService:
         """Accept only human-player actions from the public HTTP endpoint."""
         if payload.get("agent_id") != "player":
             raise ValueError("The /actions endpoint only accepts actions for player")
+        if payload.get("action") == "move":
+            raise ValueError("自由移动已暂停，位置由游戏阶段更新")
+        if payload.get("action") in {"vote_exile", "assign_duty"}:
+            raise ValueError("请通过营地的夜间投票面板操作")
+        if payload.get("action") in {"choose_cooperate", "choose_betray", "form_team",
+                                     "accept_trade", "propose_trade", "reject_trade"}:
+            raise ValueError("请通过队伍搜集或报价面板执行该操作")
         return self.submit_action(payload)
 
     def _submit_action_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._flow["phase"] in {self.PHASE_RESCUE, self.PHASE_ENDED}:
+            raise PhaseError("ACTION_NOT_ALLOWED_IN_PHASE", "救援和结局阶段不能执行日常行动")
         agent_id = _required_string(payload, "agent_id")
         action = _required_string(payload, "action")
+        if action in {"propose_trade", "accept_trade", "reject_trade"}:
+            self._require_round1_chat_phase()
         if action in self._STAGE_ACTION_ROUNDS:
             self._require_phase(action, self._PHASES_BY_ROUND[self._STAGE_ACTION_ROUNDS[action]])
         elif self._flow["phase"] == self.PHASE_ROUND1_CHAT and action not in self._ROUND1_SAFE_ACTIONS:
@@ -669,6 +793,12 @@ class GameService:
         parameters = payload.get("parameters", {})
         if not isinstance(parameters, dict):
             raise ValueError("parameters must be an object")
+        if action == "vote_exile":
+            if self.world_api.exile_limit(len(self.world_api.alive_agents)) == 0:
+                raise PhaseError("EXILE_UNAVAILABLE", "幸存者不足四人，已跳过流放")
+            if self.world_api.day in self._exile_settled_days:
+                raise ValueError("今天的流放投票已结束")
+            parameters = {**parameters, "round_id": "bonfire"}
         step = PlanStep(
             action=action,
             target_id=target_id,
@@ -753,17 +883,30 @@ class GameService:
             except Exception:
                 pass
             try:
-                return self._player_display_style() or "石仁磊"
+                return str(self.get_player_profile().get("name") or "玩家")
             except Exception:
                 return "石仁磊"
         profile = self._NPC_PROFILES.get(agent_id)
         return npc_display_name(profile) if profile else agent_id
 
     def _round3_agents_in_team(self) -> set[str]:
-        members: set[str] = set()
-        for team in self._round3_teams:
-            members.update(team["members"])
-        return members
+        return set(self._team_membership(self._round3_teams))
+
+    @staticmethod
+    def _team_membership(teams):
+        membership = {}
+        team_ids = set()
+        for team in teams:
+            team_id, members = team.get("team_id"), team.get("members")
+            if (not isinstance(team_id, str) or not team_id or team_id in team_ids
+                    or not isinstance(members, list) or len(members) not in (2, 3)):
+                raise ValueError("搜集队伍编号或人数无效")
+            team_ids.add(team_id)
+            for actor in members:
+                if not isinstance(actor, str) or actor in membership:
+                    raise ValueError("同一角色当天只能加入一支正式队伍")
+                membership[actor] = team_id
+        return membership
 
     def _round3_all_survivors_in_team(self) -> bool:
         return not self._round3_survivors_without_team()
@@ -772,6 +915,12 @@ class GameService:
         assigned = self._round3_agents_in_team()
         return [aid for aid in self._round3_alive_agents()
                 if aid not in assigned and aid not in getattr(self, "_round3_skipped", set())]
+
+    def _round3_complete_final_slot(self):
+        remaining = len(self._round3_survivors_without_team())
+        if (not self._round3_force_finalized and not self._round3_gather_completed
+                and (remaining in (2, 3) or (remaining == 1 and self._round3_teams))):
+            self.force_start_gather(allow_player_reassign=True)
 
     def _round3_next_msg_id(self) -> str:
         self._round3_msg_seq += 1
@@ -792,12 +941,32 @@ class GameService:
         if extra:
             entry.update(extra)
         self._round3_group_chat_messages.append(entry)
+        self._archive_round3_message(entry)
         if len(self._round3_group_chat_messages) > 500:
             self._round3_group_chat_messages = self._round3_group_chat_messages[-500:]
         # 只统计大群里的"聊天"消息（不含 team_id 的 chat），系统消息和邀请卡不计
         if kind == "chat" and not (extra and extra.get("team_id")):
             self._round3_chat_msg_count += 1
         return entry
+
+    def _archive_round3_message(self, entry):
+        if entry["kind"] not in {"chat", "invite_dialogue"}:
+            return
+        participants = entry.get("visible_to")
+        if entry.get("team_id"):
+            team = next((team for team in self._round3_teams if team["team_id"] == entry["team_id"]), None)
+            if team is None:
+                return
+            participants = team["members"]
+        self._append_chat_log(
+            kind="team_chat", npc_id=entry["sender_id"], npc_name=entry["sender_name"],
+            location_id="square", payload={
+                "day": entry["day"], "timestamp": entry["timestamp"], "round3_message_id": entry["id"],
+                "participants": list(participants) if participants is not None else self._round3_alive_agents(),
+                "visibility": "private" if participants is not None else "public",
+                "messages": [{"speaker": entry["sender_name"], "content": entry["content"]}],
+            },
+        )
 
     def _round3_public_payload(self) -> dict[str, Any]:
         in_team = self._round3_agents_in_team()
@@ -807,7 +976,7 @@ class GameService:
         ]
         pending = []
         for invite_id, inv in self._round3_pending_invites.items():
-            if inv.get("status") != "pending":
+            if inv.get("status") != "pending" and "player" not in [inv["inviter"], *inv["invitees"]]:
                 continue
             pending.append({
                 "invite_id": invite_id,
@@ -819,13 +988,25 @@ class GameService:
                 "declined": sorted(inv["declined"]),
                 "size": inv["size"],
                 "status": inv["status"],
+                "reason": inv.get("reason"),
+                "decision_sources": dict(inv.get("decision_sources", {})),
             })
         return {
             "ok": True,
             "day": int(self._flow["day"]),
-            "messages": list(self._round3_group_chat_messages),
+            "messages": [{k: v for k, v in msg.items() if k != "inner_thought"}
+                         for msg in self._round3_group_chat_messages
+                          if not msg.get("visible_to") or "player" in msg["visible_to"]
+                         if not msg.get("team_id") or any(
+                             team["team_id"] == msg["team_id"] and "player" in team["members"]
+                             for team in self._round3_teams
+                         ) or msg.get("kind") != "chat"],
             "teams": [dict(t, members=list(t["members"])) for t in self._round3_teams],
-            "pending_invites": pending,
+            "pending_invites": [invite for invite in pending if invite["status"] == "pending"],
+            "invitation_history": [invite for invite in pending if
+                                   "player" in [invite["inviter"], *invite["invitees"]]][-20:],
+            "game_instance_id": self._game_instance_id,
+            "message_sequence": self._round3_msg_seq,
             "all_agents": all_agents,
             "player_in_team": "player" in in_team,
             "complete": self._round3_all_survivors_in_team(),
@@ -841,10 +1022,16 @@ class GameService:
     def round3_group_chat_state(self) -> dict[str, Any]:
         with self._lock:
             self._require_phase("Round 3 群聊", self._PHASES_BY_ROUND[3])
-            self._round3_ensure_day()
-        # 每次前端轮询时，让 NPC 自发说话/发起邀请（带冷却）
+            self._expire_team_invites()
+            return self._round3_public_payload()
+
+    def tick_gather_negotiation(self, game_instance_id=None, day=None) -> dict[str, Any]:
+        with self._lock:
+            self._require_team_context(game_instance_id, day)
+            self._round3_complete_final_slot()
         self._round3_auto_tick()
         with self._lock:
+            self._require_team_context(game_instance_id, day)
             return self._round3_public_payload()
 
     # ─────── Round 3 自发群聊 ───────
@@ -856,11 +1043,9 @@ class GameService:
             if self._round3_all_survivors_in_team():
                 return
             # 已经进入强制收尾状态：只处理未决邀请，不再自发说话/发邀请
-            if self._round3_force_finalized:
-                pass
-            elif self._round3_chat_msg_count >= self._ROUND3_MAX_CHAT_MSGS:
-                # 触发强制收尾
-                self._round3_force_finalized = True
+            if self._round3_force_finalized or self._round3_gather_completed:
+                return
+            allow_chat = self._round3_chat_msg_count < self._ROUND3_MAX_CHAT_MSGS
             now = _time.time()
             do_bootstrap = not self._round3_bootstrap_done
             if not do_bootstrap:
@@ -868,91 +1053,55 @@ class GameService:
                     return
             self._round3_last_auto_ts = now
             self._round3_bootstrap_done = True
-            force_finalize = self._round3_force_finalized
-        if force_finalize:
-            # 强制阶段：把落单塞进现有 2 人队 → 塞不进就跳过
-            try:
-                self._round3_force_settle_remaining()
-            except Exception as exc:
-                logging.getLogger("game.round3").warning("force settle failed: %s", exc)
-            try:
-                self._round3_process_npc_invite_responses()
-            except Exception:
-                pass
-            return
+            instance, day = self._game_instance_id, self.world_api.day
         # 开局前两条破冰
         if do_bootstrap:
-            self._round3_spontaneous_speak(count=2)
-            self._round3_maybe_npc_initiate_invite(force=True)
+            if allow_chat:
+                self._round3_spontaneous_speak(context=(instance, day))
             return
         # 后续 tick：70% 有个 NPC 自发说一句；40% 尝试发邀请；每次都处理未决邀请
         try:
             self._round3_process_npc_invite_responses()
         except Exception:
             pass
-        if random.random() < 0.70:
+        if allow_chat and random.random() < 0.70:
             try:
-                self._round3_spontaneous_speak(count=1)
+                self._round3_spontaneous_speak(context=(instance, day))
             except Exception:
                 pass
         if random.random() < 0.40:
             try:
-                self._round3_maybe_npc_initiate_invite(force=True)
+                self._round3_maybe_npc_initiate_invite(force=True, game_instance_id=instance, day=day)
             except Exception:
                 pass
 
-    def _round3_spontaneous_speak(self, count: int = 1) -> None:
-        """随机挑一个"未组队"的 NPC 自发在群里说一句关于组队的话。"""
-        for _ in range(max(1, count)):
+    def _round3_spontaneous_speak(self, count=1, *, context=None):
+        for _ in range(count):
             with self._lock:
-                in_team = self._round3_agents_in_team()
-                free = [a for a in self.agent_ids if self.world_api.is_alive(a) and a not in in_team]
+                if context:
+                    self._require_team_context(*context)
+                if self._round3_gather_completed or self._round3_chat_msg_count >= self._ROUND3_MAX_CHAT_MSGS:
+                    return
+                free = [actor for actor in self.agent_ids if self.world_api.is_alive(actor)
+                        and actor not in self._round3_agents_in_team()]
                 if not free:
                     return
-                speaker = random.choice(free)
-                # 最近 6 条上下文，喂给 LLM 增加对话感
-                recent = list(self._round3_group_chat_messages)[-6:]
-            name = self._round3_agent_display_name(speaker)
-            profile = self._NPC_PROFILES.get(speaker, {})
-            history_txt = "\n".join(f"{m['sender_name']}: {m['content']}" for m in recent) or "（群聊刚开始）"
-            system = (
-                self._SURVIVAL_GOAL_PREFIX + "\n"
-                f"你是《迷雾孤岛》里的 NPC {name}（{profile.get('age','?')}岁）。"
-                f"性格：{profile.get('innate','')}；心态：{profile.get('currently','')}。"
-                "现在你和其他幸存者围着篝火商量白天怎么 2-3 人组队去雾区搜集资源。"
-                "请主动开口说一句中文（12-40 字），目的必须是上面【核心目的】里的一项："
-                "提议对你有利的组队、拉拢你信得过的人、暗示某人不可靠好让别人排挤他、"
-                "或先哭穷让别人少防备。别自我介绍，别说自己是 AI，别客套。"
-            ) + self._INNER_PROMPT_SUFFIX
-            user = f"最近群聊：\n{history_txt}\n\n请以 {name} 的身份主动说一句。"
-            reply = ""
-            try:
-                reply = (self._chat_client.generate(system, user, json_mode=False, temperature=0.9) or "").strip()
-            except Exception:
-                reply = ""
-            if not reply:
-                fallbacks = [
-                    "有没有人愿意跟我搭伙进雾区？只要两个人就够了。",
-                    "我不想背叛谁，但也怕被人坑，怎么定规矩？",
-                    "谁资源紧张？我们凑一组，别单干。",
-                    f"({name}扫了一圈)你们别都盯着我，说话啊。",
-                    "如果我们组队，我不藏私，说好平分。",
-                ]
-                reply = random.choice(fallbacks)
-            inner_thought, spoken = self._split_inner_thought(reply)
-            with self._lock:
-                self._round3_append_message(sender_id=speaker, kind="chat", content=spoken,
-                                            extra={"inner_thought": inner_thought} if inner_thought else None)
+                instance, day = self._game_instance_id, self.world_api.day
+            self._round3_dialogue(random.choice(free), "主动提出一个具体的组队条件或询问。",
+                                  None, instance, day, timeout=8)
 
-    def round3_send_message(self, content: str, team_id: str | None = None) -> dict[str, Any]:
+    def round3_send_message(self, content: str, team_id: str | None = None, *,
+                            game_instance_id=None, day=None) -> dict[str, Any]:
         content = (content or "").strip()
         if not content:
             raise ValueError("message content must be non-empty")
         if len(content) > 500:
             raise ValueError("message too long")
         with self._lock:
-            self._require_phase("Round 3 群聊", self._PHASES_BY_ROUND[3])
-            self._round3_ensure_day()
+            self._require_team_context(game_instance_id, day)
+            instance, day = self._game_instance_id, self.world_api.day
+            if self._round3_gather_completed or not self.world_api.is_alive("player"):
+                raise ValueError("当前无法在组队频道发言")
             # 若指定 team_id：必须是玩家所在队伍
             if team_id:
                 team = next((t for t in self._round3_teams if t["team_id"] == team_id and "player" in t["members"]), None)
@@ -963,101 +1112,137 @@ class GameService:
                 self._round3_append_message(sender_id="player", kind="chat", content=content)
         if team_id:
             # 队内小群聊：所有 NPC 队友都回复一句关于合作/背叛信任的话
-            self._round3_generate_team_reply(team_id=team_id, trigger_content=content)
+            self._round3_generate_team_reply(team_id=team_id, trigger_content=content, context=(instance, day))
         else:
             # 大群聊
-            self._round3_generate_npc_reply(trigger_sender="player", trigger_content=content)
-            self._round3_process_npc_invite_responses()
-            self._round3_maybe_npc_initiate_invite()
+            self._round3_generate_npc_reply(trigger_sender="player", trigger_content=content, context=(instance, day))
         with self._lock:
+            self._require_team_context(instance, day)
+            self._autosave_snapshot_quietly()
             return self._round3_public_payload()
 
-    def _round3_generate_team_reply(self, team_id: str, trigger_content: str) -> None:
+    def _round3_generate_team_reply(self, team_id, trigger_content, *, context=None):
         with self._lock:
-            team = next((t for t in self._round3_teams if t["team_id"] == team_id), None)
+            instance, day = context or (self._game_instance_id, self.world_api.day)
+            self._require_team_context(instance, day)
+            team = next((team for team in self._round3_teams if team["team_id"] == team_id), None)
             if not team:
                 return
-            teammates = [m for m in team["members"] if m != "player"]
-        for tid in teammates:
-            profile = self._NPC_PROFILES.get(tid, {})
-            name = self._round3_agent_display_name(tid)
-            system = self._render_prompt(
-                "round3_team_prompt_template",
-                self._DEFAULT_ROUND3_TEAM_PROMPT_TEMPLATE,
-                {"name": name, "team_id": team_id, "trigger_content": trigger_content,
-                 "player_profile": self._player_display_style()},
-            )
-            system = self._SURVIVAL_GOAL_PREFIX + "\n" + system + (
-                "\n【队内特别提示】队内小群聊里，你既要显得可信让队友愿意合作（合作各得 2 份），"
-                "同时暗自评估：如果你背叛而对方合作，你独吞 3 份。用话术套出对方倾向，"
-                "别把自己的真实打算说破。"
-            ) + self._INNER_PROMPT_SUFFIX
-            user = f"{self._round3_agent_display_name('player')}刚说：「{trigger_content}」\n请以 {name} 的身份，围绕合作/背叛信任回一句。"
-            reply = ""
-            try:
-                reply = (self._chat_client.generate(system, user, json_mode=False, temperature=0.85) or "").strip()
-            except Exception:
-                reply = ""
-            if not reply:
-                options = [
-                    f"我可以承诺合作，但你也得让我放心。",
-                    f"说实话，我最怕的就是队友临阵背叛。",
-                    f"我们要不要提前定个规矩，谁背叛就分文不得？",
-                    f"({name}顿了一下)你先说，你会怎么选？",
-                    f"我倾向合作，但看你怎么表现。",
-                ]
-                reply = random.choice(options)
-            inner_thought, spoken = self._split_inner_thought(reply)
-            with self._lock:
-                self._round3_append_message(
-                    sender_id=tid, kind="chat", content=spoken,
-                    extra={"team_id": team_id, "inner_thought": inner_thought} if inner_thought else {"team_id": team_id},
-                )
+            teammates = [actor for actor in team["members"] if actor != "player"]
+        deadline = monotonic() + 23
+        for actor in teammates:
+            remaining = deadline - monotonic()
+            if remaining < 1:
+                break
+            self._round3_dialogue(actor, trigger_content, team_id, instance, day, timeout=remaining)
 
-    def _round3_generate_npc_reply(self, trigger_sender: str, trigger_content: str) -> None:
-        candidates = [aid for aid in self.agent_ids if self.world_api.is_alive(aid) and aid != trigger_sender]
-        if not candidates:
-            return
-        responder = random.choice(candidates)
-        name = self._round3_agent_display_name(responder)
-        sender_name = self._round3_agent_display_name(trigger_sender)
-        profile = self._NPC_PROFILES.get(responder, {})
-        system = (
-            self._SURVIVAL_GOAL_PREFIX + "\n"
-            f"你是《迷雾孤岛》里的 NPC {name}，正在篝火群聊里"
-            f"跟其他幸存者商量白天怎么 2-3 人组队去雾区搜集资源。"
-            f"你刚听到 {sender_name} 说了一句话，请用一句中文短回应（10-40 字），"
-            "回应必须服务【核心目的】：为自己争船票、争资源、争联盟、探对方底牌，"
-            "或反手把 {sender_name} 塑造成不可靠的人。可以附和、反对、装糊涂、"
-            "抛条件、下钩子。别客套，别自我介绍，别说自己是 AI。"
-        ) + self._INNER_PROMPT_SUFFIX
-        user = f"{sender_name} 说：「{trigger_content}」\n请以 {name} 的身份回一句。"
-        reply = ""
-        try:
-            reply = (self._chat_client.generate(system, user, json_mode=False, temperature=0.9) or "").strip()
-        except Exception:
-            reply = ""
-        if not reply:
-            currently = profile.get("currently", "")
-            options = [
-                f"({name}沉吟片刻)嗯，我在想同一件事。",
-                f"我倾向找两个我信得过的人一起走。",
-                f"你这么说，我倒想问问谁愿意跟我一队。",
-                f"{currently[:20]}……先别急着定。",
-            ]
-            reply = random.choice([o for o in options if o.strip()])
-        inner_thought, spoken = self._split_inner_thought(reply)
+    def _round3_generate_npc_reply(self, trigger_sender, trigger_content, *, context=None):
         with self._lock:
-            self._round3_append_message(sender_id=responder, kind="chat", content=spoken,
-                                        extra={"inner_thought": inner_thought} if inner_thought else None)
+            instance, day = context or (self._game_instance_id, self.world_api.day)
+            self._require_team_context(instance, day)
+            candidates = [actor for actor in self._round3_survivors_without_team() if actor != "player"]
+            if not candidates:
+                return
+            mentioned = self._dialogue_subjects(trigger_content, {
+                actor: self._round3_agent_display_name(actor) for actor in candidates})
+            speaker = mentioned[0] if mentioned else random.choice(candidates)
+        self._round3_dialogue(speaker, trigger_content, None, instance, day)
+
+    def _dead_npc_aliases(self) -> set[str]:
+        return {
+            alias for actor in self.agent_ids if not self.world_api.is_alive(actor)
+            for alias in (actor, self._round3_agent_display_name(actor))
+        }
+
+    def _npc_role_prompt(self, actor: str) -> str:
+        profile = self._NPC_PROFILES[actor]
+        return (
+            f"【角色设定】{npc_display_name(profile)}，{profile['age']}岁，{profile['role']}。\n"
+            f"性格：{profile['innate']}。技能与做事方式：{profile['learned']}。\n"
+            f"过去：{profile['backstory']}\n习惯：{profile['lifestyle']}。当前目标：{profile['currently']}。\n"
+            f"说话特点：{profile.get('speech_style') or profile['innate']}\n"
+            "按这个人的判断和口吻开口；设定是私下参考，不朗读设定，也不主动暴露隐秘动机。"
+        )
+
+    def _round3_dialogue(self, speaker, trigger, team_id, instance, day, *, timeout=23):
+        with self._lock:
+            self._require_team_context(instance, day)
+            if self._round3_gather_completed or not self.world_api.is_alive(speaker):
+                return
+            channel = "队内商量合作、路线和分工" if team_id else "在白天广场交流组队计划"
+            team = next((team for team in self._round3_teams if team["team_id"] == team_id), None)
+            if team_id and (not team or speaker not in team["members"]):
+                return
+            if not team_id:
+                free = self._round3_survivors_without_team()
+                if speaker not in free or len(free) < 2:
+                    return
+                allowed = "、".join(self._round3_agent_display_name(actor) for actor in free if actor != speaker)
+                channel += f"。只可对这些未组队的人发言：{allowed}。禁止点名名单之外的人"
+            roster = tuple(team["members"]) if team else None
+            name = self._round3_agent_display_name(speaker)
+            dead_aliases = self._dead_npc_aliases()
+            recent = self._round3_recent_dialogue(team_id)
+            # The player message is supplied as the latest turn, not twice.
+            if recent and recent[-1]["sender_id"] == "player" and recent[-1]["content"] == trigger:
+                recent.pop()
+            history = "\n".join(f'{line["sender_name"]}：{line["content"][:120]}' for line in recent[-6:])
+            prior_replies = [line["content"] for line in recent if line["sender_id"] != "player"]
+            memory = self._memory_prompt_block([speaker], query=trigger, excluded_mentions=dead_aliases)
+            living = "、".join(self._round3_agent_display_name(actor) for actor in sorted(self.world_api.alive_agents))
+            system = (f"{self._npc_role_prompt(speaker)}\n第{day}天，你正在{channel}。"
+                      f"当前存活名单：{living}。不要提及名单外的人。"
+                      "根据最近发言和你知道的事实，用一句中文直接回应。不要公开私人库存，不写内心或姓名标签。"
+                      "用你自己的一个具体条件、顾虑或行动回应。不要照搬任何人的话，也不要用空泛的信任口号。"
+                      "口头商量不会更改正式队伍。\n" + memory + "\n近期发言：\n" + history)
+        try:
+            spoken, _, _ = self._generate_dialogue(
+                system, [], trigger, name, request_id=uuid4().hex, actor_id=speaker,
+                phase="team_chat", deadline=monotonic() + timeout, other_replies=prior_replies,
+            )
+        except ChatValidationError:
+            return
+        with self._lock:
+            self._require_team_context(instance, day)
+            if self._round3_gather_completed or not self.world_api.is_alive(speaker):
+                return
+            if any(alias in spoken for alias in self._dead_npc_aliases()):
+                return
+            latest_replies = [line["content"] for line in self._round3_recent_dialogue(team_id)
+                              if line["sender_id"] != "player"]
+            if not validate_dialogue_reply(trigger, spoken, latest_replies)[0]:
+                return
+            if team_id and not any(team["team_id"] == team_id and tuple(team["members"]) == roster
+                                   for team in self._round3_teams):
+                return
+            if not team_id:
+                free = self._round3_survivors_without_team()
+                if speaker not in free or len(free) < 2:
+                    return
+                blocked = {"player", *self.agent_ids} - set(free)
+                if any(self._round3_agent_display_name(actor) in spoken or actor in spoken for actor in blocked):
+                    return
+            extra = {"team_id": team_id} if team_id else None
+            self._round3_append_message(sender_id=speaker, kind="chat", content=spoken, extra=extra)
+            self._autosave_snapshot_quietly()
+
+    def _round3_recent_dialogue(self, team_id):
+        dead_aliases = self._dead_npc_aliases()
+        return [line for line in self._round3_group_chat_messages
+                if line.get("team_id") == team_id and line["kind"] == "chat"
+                and self.world_api.is_alive(line["sender_id"])
+                and not any(alias in line["content"] for alias in dead_aliases)][-12:]
 
     def round3_invite(self, invitees: list[str], size: int | None = None,
-                       inviter: str = "player") -> dict[str, Any]:
+                       inviter: str = "player", *, game_instance_id=None, day=None,
+                       request_id=None, counter_to=None) -> dict[str, Any]:
         if not isinstance(invitees, list) or not invitees:
             raise ValueError("invitees must be a non-empty list")
         if not all(isinstance(x, str) for x in invitees):
             raise ValueError("invitees must be strings")
         unique_invitees = list(dict.fromkeys(invitees))
+        if len(unique_invitees) != len(invitees):
+            raise ValueError("不能重复选择同一名队友")
         if inviter in unique_invitees:
             raise ValueError("inviter cannot be in invitees list")
         team_size = len(unique_invitees) + 1
@@ -1066,8 +1251,18 @@ class GameService:
         if team_size not in (2, 3):
             raise ValueError("team size must be 2 or 3")
         with self._lock:
-            self._require_phase("Round 3 群聊", self._PHASES_BY_ROUND[3])
-            self._round3_ensure_day()
+            self._require_team_context(game_instance_id, day)
+            self._expire_team_invites()
+            for prior in self._round3_pending_invites.values():
+                if request_id and prior.get("request_id") == request_id and prior["inviter"] == inviter:
+                    if set(prior["invitees"]) != set(unique_invitees):
+                        raise ValueError("邀请编号已用于其他名单")
+                    return self._round3_public_payload()
+                if (prior["status"] == "pending" and prior["inviter"] == inviter
+                        and set(prior["invitees"]) == set(unique_invitees)):
+                    return self._round3_public_payload()
+            if self._round3_force_finalized or self._round3_gather_completed:
+                raise ValueError("队伍已经锁定，无法再发邀请")
             in_team = self._round3_agents_in_team()
             for aid in [inviter, *unique_invitees]:
                 if aid not in {"player", *self.agent_ids}:
@@ -1085,6 +1280,9 @@ class GameService:
                 "declined": set(),
                 "size": team_size,
                 "status": "pending",
+                "request_id": request_id,
+                "expires_at": time() + 120,
+                "counter_to": counter_to,
             }
             names = "、".join(self._round3_agent_display_name(x) for x in unique_invitees)
             content = f"{self._round3_agent_display_name(inviter)} 邀请 {names} 组队（{team_size}人）"
@@ -1092,16 +1290,37 @@ class GameService:
                 sender_id=inviter, kind="invite", content=content,
                 extra={"invite_id": invite_id, "invitees": list(unique_invitees), "size": team_size},
             )
-        # 让所有邀请对象里的 NPC 尝试自动答复
-        self._round3_process_npc_invite_responses()
+            self._autosave_snapshot_quietly()
+        if counter_to is None:
+            self._round3_process_npc_invite_responses(game_instance_id=game_instance_id, day=day)
         with self._lock:
+            self._require_team_context(game_instance_id, day)
             return self._round3_public_payload()
 
-    def round3_invite_respond(self, invite_id: str, agent_id: str, accept: bool) -> dict[str, Any]:
+    def _require_team_context(self, game_instance_id=None, day=None):
+        self._validate_game_instance(game_instance_id)
+        self._require_phase("组队协商", self._PHASES_BY_ROUND[3])
+        if day is not None and (type(day) is not int or day != self.world_api.day):
+            raise StaleGameSessionError("这条组队操作属于旧回合")
+        self._round3_ensure_day()
+
+    def _expire_team_invites(self):
+        now = time()
+        for invite in self._round3_pending_invites.values():
+            deadline = invite.get("expires_at")
+            if invite["status"] == "pending" and deadline is not None and deadline <= now:
+                invite.update(status="cancelled", reason="邀请已过期")
+                self._round3_append_message(sender_id="system", kind="system", content="一份组队邀请已过期。",
+                    extra={"invite_id": invite["invite_id"], "visible_to": [invite["inviter"], *invite["invitees"]]})
+
+    def round3_invite_respond(self, invite_id: str, agent_id: str, accept: bool, *,
+                              game_instance_id=None, day=None) -> dict[str, Any]:
         with self._lock:
-            self._require_phase("Round 3 群聊", self._PHASES_BY_ROUND[3])
-            self._round3_ensure_day()
+            self._require_team_context(game_instance_id, day)
+            self._expire_team_invites()
             inv = self._round3_pending_invites.get(invite_id)
+            if inv and agent_id in inv["accepted" if accept else "declined"]:
+                return self._round3_public_payload()
             if inv is None or inv.get("status") != "pending":
                 raise ValueError("invite not found or already resolved")
             if agent_id not in inv["invitees"]:
@@ -1109,9 +1328,20 @@ class GameService:
             if agent_id in inv["accepted"] or agent_id in inv["declined"]:
                 raise ValueError("already responded")
             self._round3_apply_invite_response(invite_id, agent_id, accept)
-        # 触发后续 NPC 自动答复（可能因为该邀请状态变化）
-        self._round3_process_npc_invite_responses()
+            self._autosave_snapshot_quietly()
+            return self._round3_public_payload()
+
+    def round3_cancel_invite(self, invite_id, game_instance_id, day):
         with self._lock:
+            self._require_team_context(game_instance_id, day)
+            invite = self._round3_pending_invites.get(invite_id)
+            if not invite or invite["inviter"] != "player":
+                raise ValueError("只能取消自己发出的邀请")
+            if invite["status"] == "pending":
+                invite.update(status="cancelled", reason="发起者已撤回")
+                self._round3_append_message(sender_id="system", kind="system",
+                    content="玩家撤回了组队邀请。", extra={"invite_id": invite_id})
+                self._autosave_snapshot_quietly()
             return self._round3_public_payload()
 
     def _round3_apply_invite_response(self, invite_id: str, agent_id: str, accept: bool) -> None:
@@ -1123,6 +1353,7 @@ class GameService:
         if not accept:
             inv["declined"].add(agent_id)
             inv["status"] = "cancelled"
+            inv["reason"] = f"{name}拒绝了邀请"
             self._round3_append_message(
                 sender_id=agent_id, kind="invite_reject",
                 content=f"{name} 拒绝了这次组队邀请",
@@ -1134,35 +1365,45 @@ class GameService:
                 extra={"invite_id": invite_id},
             )
             return
+        members = [inv["inviter"], *inv["invitees"]]
+        if set(members) & self._round3_agents_in_team() or not all(map(self.world_api.is_alive, members)):
+            inv.update(status="cancelled", reason="成员已入队或无法行动")
+            return
         inv["accepted"].add(agent_id)
+        if inv["accepted"] == set(inv["invitees"]):
+            if not self._round3_finalize_team(invite_id):
+                inv["accepted"].discard(agent_id)
+                return
         self._round3_append_message(
             sender_id=agent_id, kind="invite_accept",
             content=f"{name} 接受了组队邀请",
             extra={"invite_id": invite_id},
         )
-        if inv["accepted"] >= set(inv["invitees"]):
-            self._round3_finalize_team(invite_id)
-
-    def _round3_finalize_team(self, invite_id: str) -> None:
+    def _round3_finalize_team(self, invite_id: str) -> bool:
         inv = self._round3_pending_invites.get(invite_id)
-        if inv is None:
-            return
+        if not inv or inv["status"] != "pending" or inv["accepted"] != set(inv["invitees"]):
+            return False
         team_id = f"team_{uuid4().hex[:8]}"
         members = [inv["inviter"], *inv["invitees"]]
-        # 调用 world_api.do_form_team。inviter 作为 actor，第一个 invitee 作为 target。
+        team = {"team_id": team_id, "members": members, "formed_at": time()}
+        checkpoint = deepcopy(self.world_api.export_snapshot())
         try:
-            self.world_api.do_form_team(
-                inv["inviter"], inv["invitees"][0], team_id,
-                team_size=len(members), members=list(inv["invitees"]),
-            )
+            self._team_membership([*self._round3_teams, team])
+            self._sync_gather_team(team)
         except Exception as exc:
+            self.world_api.import_snapshot(checkpoint)
+            inv.update(status="cancelled", reason="成队未获确认，请重新邀请")
             logging.getLogger("game.round3").warning("do_form_team failed: %s", exc)
-        import time as _time
-        self._round3_teams.append({
-            "team_id": team_id,
-            "members": list(members),
-            "formed_at": _time.time(),
-        })
+            return False
+        self._round3_teams.append(team)
+        memory = self.adapter.integrated.planner.memory
+        for actor in members:
+            if actor == "player":
+                continue
+            allies = "、".join(self._round3_agent_display_name(other) for other in members if other != actor)
+            memory.add(actor, f"第 {self.world_api.day} 天，我已接受与 {allies} 一起搜集的约定。",
+                       tags=("promise", "team"), participants=members, importance=6,
+                       metadata={"team_id": team_id, "day": self.world_api.day})
         inv["status"] = "formed"
         names = "、".join(self._round3_agent_display_name(x) for x in members)
         self._round3_append_message(
@@ -1174,58 +1415,158 @@ class GameService:
         for other_id, other in list(self._round3_pending_invites.items()):
             if other_id == invite_id or other.get("status") != "pending":
                 continue
-            new_invitees = [x for x in other["invitees"] if x not in members]
-            if other["inviter"] in members or not new_invitees:
-                other["status"] = "cancelled"
+            if set(members).intersection([other["inviter"], *other["invitees"]]):
+                other.update(status="cancelled", reason="有成员已加入其他队伍")
                 self._round3_append_message(
                     sender_id="system", kind="system",
                     content=f"{self._round3_agent_display_name(other['inviter'])} 的邀请已自动作废（有人已入队）",
                     extra={"invite_id": other_id},
                 )
+        try:
+            self._round3_complete_final_slot()
+        except ValueError:
+            logging.getLogger("game.team").warning("Automatic final team assignment failed", exc_info=True)
+        return True
+
+    def _oral_team_intent(self, actor_id, partner_id):
+        if partner_id == "player":
+            for entry in reversed(self._chat_log):
+                if (entry["day"] == self.world_api.day and entry["kind"] == "player_npc"
+                        and entry["npc_id"] == actor_id and type(entry.get("team_intent")) is bool):
+                    return entry["team_intent"]
+            return None
+        for group in reversed(self._round2_conversation_groups):
+            if group.get("day") != self.world_api.day:
                 continue
-            # 重构邀请：如果 size 已经无法满足，取消
-            other["invitees"] = new_invitees
-            other["size"] = len(new_invitees) + 1
-            other["accepted"] = {x for x in other["accepted"] if x not in members}
-            other["declined"] = {x for x in other["declined"] if x not in members}
-            if other["size"] not in (2, 3):
-                other["status"] = "cancelled"
+            if (group.get("dialogue_source") == "model"
+                    and {actor_id, partner_id}.issubset(group.get("participants", []))):
+                name = group.get("participant_names", {}).get(actor_id)
+                if any(line["speaker"] == name for line in self._round2_scoped_messages(group)):
+                    return group.get("team_intent", {}).get(name)
+        return None
 
-    def _round3_process_npc_invite_responses(self) -> None:
-        """For each pending invite, let unanswered NPCs decide once."""
+    def _round3_process_npc_invite_responses(self, *, game_instance_id=None, day=None):
         with self._lock:
-            in_team = self._round3_agents_in_team()
-            pending_ids = [iid for iid, inv in self._round3_pending_invites.items()
-                           if inv.get("status") == "pending"]
-            decisions: list[tuple[str, str, bool]] = []
-            for iid in pending_ids:
-                inv = self._round3_pending_invites[iid]
-                for aid in list(inv["invitees"]):
-                    if aid == "player":
+            self._require_team_context(game_instance_id, day)
+            self._expire_team_invites()
+            instance, day = self._game_instance_id, self.world_api.day
+            if self._round3_force_finalized or self._round3_gather_completed:
+                return
+            tasks = [(iid, actor) for iid, invite in self._round3_pending_invites.items()
+                     if invite["status"] == "pending" for actor in invite["invitees"]
+                     if actor != "player" and actor not in invite["accepted"]
+                     and (iid, actor) not in self._round3_deciding][:2]
+            self._round3_deciding.update(tasks)
+        deadline = monotonic() + 23
+        try:
+            for iid, actor in tasks:
+                with self._lock:
+                    self._require_team_context(instance, day)
+                    self._expire_team_invites()
+                    invite = self._round3_pending_invites[iid]
+                    if invite["status"] != "pending":
                         continue
-                    if aid in in_team:
-                        continue
-                    if aid in inv["accepted"] or aid in inv["declined"]:
-                        continue
-                    trust = 0.5
+                    members = [invite["inviter"], *invite["invitees"]]
+                    name = self._round3_agent_display_name(actor)
+                    contacts = []
+                    scores = []
+                    relationships = self.adapter.integrated.system.get_state(actor).relationships
+                    for other in members:
+                        if other == actor:
+                            continue
+                        relation = relationships.get(other)
+                        cooperation, betrayals = self._team_experience(actor, other)
+                        intent = self._oral_team_intent(actor, other)
+                        trust = relation.trust if relation else 0.5
+                        affinity = relation.affinity if relation else 0.5
+                        suspicion = relation.suspicion if relation else 0.0
+                        score = trust + 0.25 * (affinity - 0.5) - 0.25 * suspicion
+                        if intent is not None:
+                            score += 0.2 if intent else -0.2
+                        score += 0.10 * min(cooperation, 3) - 0.35 * min(betrayals, 3)
+                        scores.append(score)
+                        contacts.append({"id": other, "name": self._round3_agent_display_name(other), "trust": trust,
+                                         "affinity": affinity, "suspicion": suspicion, "oral_intent": intent,
+                                         "cooperations": cooperation, "betrayals_against_me": betrayals})
+                    memory = self._memory_prompt_block([actor], query=" ".join(members) + " 合作 组队 自愿值班",
+                                                       excluded_mentions=self._dead_npc_aliases())
+                    persona = self._npc_role_prompt(actor)
+                    allow_counter = invite.get("counter_to") is None and len(contacts) > 1
+                accept = min(scores) + random.uniform(-0.15, 0.15) > 0.35
+                source, spoken = "rules", ""
+                counter = None
+                repeat_betrayer = any(self._avoids_betrayer(actor, contact["id"]) for contact in contacts)
+                if repeat_betrayer:
+                    accept = False
+                    source, spoken = "memory", "我被这份名单里的人背叛过不止一次，这次我不组队。"
+                elif isinstance(self._chat_client._inner, LLMManager) and deadline - monotonic() > 1:
                     try:
-                        rel = self.adapter.integrated.system.get_state(aid).relationships.get(inv["inviter"])
-                        if rel is not None:
-                            trust = float(rel.trust)
-                    except Exception:
-                        trust = 0.5
-                    accept = (trust + random.uniform(-0.15, 0.15)) > 0.35
-                    decisions.append((iid, aid, accept))
-            for iid, aid, accept in decisions:
-                inv = self._round3_pending_invites.get(iid)
-                if inv is None or inv.get("status") != "pending":
-                    continue
-                self._round3_apply_invite_response(iid, aid, accept)
+                        counter_prompt = (
+                            '也可返回 {"decision":"counter","partner":"原名单中另一人的ID","content":"提出双人组队的话"}。'
+                            if allow_counter else ""
+                        )
+                        raw = self._chat_client.chat(build_chat_messages(
+                            f"{persona}\n只谈当前邀请名单上的人。结合记忆决定是否参加白天搜集。"
+                            "用自己的口吻说明一个具体理由或条件。"
+                            '返回 JSON：{"decision":"accept 或 decline 或 hesitate","content":"一句实际说出口的话"}。\n'
+                            + counter_prompt + memory, [], json.dumps(contacts, ensure_ascii=False)),
+                            json_mode=True, temperature=0.5, timeout_seconds=deadline - monotonic())
+                        data = self._parse_llm_json_object(raw)
+                        decision = data.get("decision")
+                        candidate = data.get("content")
+                        if decision not in ("accept", "decline", "hesitate", "counter") or not isinstance(candidate, str):
+                            raise ValueError("invalid invite decision")
+                        candidate = strip_speaker_prefix(candidate, name)
+                        valid, reason = validate_dialogue_reply("", candidate, [],
+                            speaker_names=tuple(npc_display_name(profile) for profile in self._NPC_PROFILES.values()))
+                        if not valid:
+                            raise ValueError(reason)
+                        if decision == "accept" and re.search(r"不愿|不想|拒绝|不加入", candidate):
+                            raise ValueError("decision contradicted by reply")
+                        if decision == "counter":
+                            proposed = data.get("partner")
+                            if not allow_counter or proposed not in [contact["id"] for contact in contacts]:
+                                raise ValueError("invalid counter invitation")
+                            counter = proposed
+                        accept = {"accept": True, "decline": False, "hesitate": None, "counter": False}[decision]
+                        source, spoken = "model", candidate
+                    except Exception as exc:
+                        logging.getLogger("game.team").info("invite decision fallback actor=%s error=%s", actor, type(exc).__name__)
+                with self._lock:
+                    self._require_team_context(instance, day)
+                    invite = self._round3_pending_invites[iid]
+                    if invite["status"] != "pending" or actor in invite["accepted"]:
+                        continue
+                    if accept is None:
+                        invite.update(status="cancelled", reason=f"{name}暂未同意这份邀请")
+                        self._round3_append_message(sender_id="system", kind="system", content=invite["reason"],
+                            extra={"invite_id": iid, "visible_to": members})
+                    else:
+                        self._round3_apply_invite_response(iid, actor, accept)
+                    if spoken and not any(alias in spoken for alias in self._dead_npc_aliases()):
+                        self._round3_append_message(sender_id=actor, kind="invite_dialogue", content=spoken,
+                            extra={"invite_id": iid, "decision_source": source,
+                                   "visible_to": members})
+                    invite.setdefault("decision_sources", {})[actor] = source
+                    self._autosave_snapshot_quietly()
+                if counter is not None:
+                    try:
+                        self.round3_invite([counter], inviter=actor, game_instance_id=instance, day=day, counter_to=iid)
+                    except ValueError as exc:
+                        logging.getLogger("game.team").info("counter invitation skipped: %s", exc)
+        finally:
+            with self._lock:
+                if instance == self._game_instance_id and day == self.world_api.day:
+                    self._round3_deciding.difference_update(tasks)
 
-    def _round3_maybe_npc_initiate_invite(self, force: bool = False) -> None:
+    def _round3_maybe_npc_initiate_invite(self, force: bool = False, *, game_instance_id=None, day=None) -> None:
         if not force and random.random() >= 0.10:
             return
         with self._lock:
+            self._require_team_context(game_instance_id, day)
+            instance, day = self._game_instance_id, self.world_api.day
+            if self._round3_force_finalized or self._round3_gather_completed:
+                return
             in_team = self._round3_agents_in_team()
             free_npcs = [a for a in self.agent_ids
                          if self.world_api.is_alive(a) and a not in in_team
@@ -1241,10 +1582,14 @@ class GameService:
             if len(free_npcs) < 2 and not player_free:
                 return
             inviter = random.choice(free_npcs)
+            player_free = player_free and not self._avoids_betrayer(inviter, "player")
             others = [a for a in free_npcs if a != inviter]
             if player_free:
                 others.append("player")
+            others = [actor for actor in others if not self._avoids_betrayer(inviter, actor)]
             ranked = self._round2_rank_partners(inviter, [o for o in others if o != "player"]) or []
+            intent_order = {True: 0, None: 1, False: 2}
+            ranked.sort(key=lambda partner: intent_order[self._oral_team_intent(inviter, partner)])
             # 让玩家有 40% 概率被列入 invitee 首位（不完全交给 rank）
             if player_free and random.random() < 0.40:
                 ranked = ["player"] + [x for x in ranked if x != "player"]
@@ -1258,158 +1603,227 @@ class GameService:
             invitees = ranked[: size - 1]
             if not invitees:
                 return
+            candidate_info = []
+            relationships = self.adapter.integrated.system.get_state(inviter).relationships
+            for actor in ranked:
+                relation = relationships.get(actor)
+                cooperation, betrayals = self._team_experience(inviter, actor)
+                candidate_info.append({"id": actor, "name": self._round3_agent_display_name(actor),
+                    "trust": relation.trust if relation else None, "affinity": relation.affinity if relation else None,
+                    "suspicion": relation.suspicion if relation else None,
+                    "cooperations": cooperation, "betrayals_against_me": betrayals,
+                    "their_oral_intent": self._oral_team_intent(actor, inviter) if actor != "player" else None,
+                    "my_oral_intent": self._oral_team_intent(inviter, actor)})
+            persona = self._npc_role_prompt(inviter)
+            memory = self._memory_prompt_block([inviter], query="组队 合作 搜集")
+        if isinstance(self._chat_client._inner, LLMManager):
+            try:
+                system = (f"{persona}\n在白天正式邀请一到两名候选者一起搜集。根据关系、口头约定和记忆选择。"
+                          '只输出 JSON 对象 {"partners":["候选人ID"]}。暂不邀请则返回空数组。\n' + memory)
+                raw = self._chat_client.chat(build_chat_messages(system, [], json.dumps(candidate_info, ensure_ascii=False)),
+                                             json_mode=True, temperature=0.55, timeout_seconds=10)
+                partners = self._parse_llm_json_object(raw).get("partners")
+                if (not isinstance(partners, list) or len(partners) > 2
+                        or any(not isinstance(actor, str) or actor not in ranked for actor in partners)
+                        or len(set(partners)) != len(partners)):
+                    raise ValueError("invalid NPC partner choice")
+                if not partners:
+                    return
+                invitees, size = partners, len(partners) + 1
+            except Exception as exc:
+                logging.getLogger("game.team").info("partner selection fallback actor=%s error=%s", inviter, type(exc).__name__)
         try:
-            self.round3_invite(invitees, size=size, inviter=inviter)
+            if player_free and "player" not in invitees and len(free_npcs) <= len(invitees) + 1:
+                invitees, size = ["player"], 2
+            self.round3_invite(invitees, size=size, inviter=inviter, game_instance_id=instance, day=day)
         except Exception as exc:
             logging.getLogger("game.round3").debug("npc initiate invite failed: %s", exc)
 
-    def _round3_force_settle_remaining(self) -> None:
-        """强制收尾：把每个落单幸存者塞进现有 2 人队升级成 3 人队；
-        塞不进（都已是 3 人队，或无 2 人队可用）就标为 skipped —— 本回合不参与搜集。
-        同时取消所有尚未成交的 pending 邀请，防止 UI 上一直堆着卡片。"""
+    def _round3_force_settle_remaining(self, *, allow_player_reassign=False) -> None:
         with self._lock:
-            leftover = self._round3_survivors_without_team()
-            if not leftover:
+            if self._round3_gather_completed or self._round3_force_finalized:
                 return
-            # 优先把非玩家落单 NPC 塞进 2 人队
-            npc_leftover = [a for a in leftover if a != "player"]
-            player_leftover = "player" in leftover
-            for aid in npc_leftover:
-                slot_team = next((t for t in self._round3_teams if len(t["members"]) == 2), None)
-                if slot_team is None:
-                    self._round3_skipped.add(aid)
-                    self._round3_append_message(
-                        sender_id="system", kind="system",
-                        content=f"{self._round3_agent_display_name(aid)} 未能加入任何队伍，本回合跳过搜集，无资源产出。",
-                        extra={"skipped_agent": aid},
-                    )
-                    continue
-                slot_team["members"].append(aid)
-                # 同步 world_api（尽力而为）
-                try:
-                    self.world_api.do_form_team(
-                        slot_team["members"][0], aid, slot_team["team_id"],
-                        team_size=len(slot_team["members"]), members=list(slot_team["members"][1:]),
-                    )
-                except Exception:
-                    pass
-                self._round3_append_message(
-                    sender_id="system", kind="system",
-                    content=f"{self._round3_agent_display_name(aid)} 被系统安排加入 {slot_team['team_id']}（升级为 3 人队）。",
-                    extra={"team_id": slot_team["team_id"], "auto_join": aid},
-                )
-            # 玩家落单：如果玩家自愿组队但没成，最后也塞进一个 2 人队
-            if player_leftover:
-                slot_team = next((t for t in self._round3_teams if len(t["members"]) == 2), None)
-                if slot_team is not None:
-                    slot_team["members"].append("player")
-                    self._round3_append_message(
-                        sender_id="system", kind="system",
-                        content=f"你被系统安排加入 {slot_team['team_id']}（升级为 3 人队）。",
-                        extra={"team_id": slot_team["team_id"], "auto_join": "player"},
-                    )
-                else:
-                    self._round3_skipped.add("player")
-                    self._round3_append_message(
-                        sender_id="system", kind="system",
-                        content="你未能加入任何队伍，本回合跳过搜集，无资源产出。",
-                        extra={"skipped_agent": "player"},
-                    )
-            # 强制阶段：作废剩余 pending 邀请
-            for iid, inv in list(self._round3_pending_invites.items()):
-                if inv.get("status") == "pending":
-                    inv["status"] = "cancelled"
-
-    def start_gather(self, target_id: str, player_choice: str) -> list[dict[str, Any]]:
-        """Run one complete two-person gather in the fog zone.
-
-        The player chooses only their own stance.  The teammate's stance is
-        chosen from that NPC's public social state, then the authoritative
-        Role1 gather settlement distributes the result.
-        """
-        if player_choice not in {"cooperate", "betray"}:
-            raise ValueError("Gather choice must be cooperate or betray")
-        with self._lock:
-            self._require_phase("组队搜集", self._PHASES_BY_ROUND[3])
-            self._round3_ensure_day()
-            if getattr(self, "_round3_gather_completed", False):
-                raise ValueError("本回合已经完成过搜集，合作和背叛合计只能选择一次")
-            if target_id not in self.agent_ids:
-                raise ValueError("Choose an AI-controlled NPC as the gather teammate")
-            if not self.world_api.is_alive("player") or not self.world_api.is_alive(target_id):
-                raise ValueError("Both gather participants must be alive")
-            # 位置校验已移除（GAME_INTRO 更新：白天迷雾无毒，随时可组队搜集）
-            # 强制全员组队：所有存活者必须先加入队伍（跳过者除外）
-            unassigned = self._round3_survivors_without_team()
-            if unassigned:
-                names_ = "、".join(self._round3_agent_display_name(a) for a in unassigned)
-                raise ValueError(f"还有未组队的幸存者：{names_}，全员组队后才能开始搜集")
-            if "player" in self._round3_skipped:
-                raise ValueError("你被跳过本回合搜集，无法开始搜集")
-            if target_id in self._round3_skipped:
-                raise ValueError("该 NPC 本回合被跳过搜集，无法作为你的队友")
-            interaction_id = f"gather_{uuid4().hex[:10]}"
-            team_step = PlanStep(
-                action="form_team", target_id=target_id, purpose="gather resources",
-                parameters={"team_id": interaction_id, "members": [target_id], "team_size": 2, "objective": "gather"},
-            )
-            formation = self.adapter.execute_step("player", team_step)
-            if not formation.success:
-                raise ValueError(formation.reason)
-            self._record_action_event(formation, "player")
-
-            player_action = "choose_cooperate" if player_choice == "cooperate" else "choose_betray"
-            player_result = self.adapter.execute_step("player", PlanStep(
-                action=player_action, target_id=target_id, purpose="player gather choice",
-                parameters={"interaction_id": interaction_id, "team": ["player", target_id], "team_size": 2},
-            ))
-            self._record_action_event(player_result, "player")
-
-            npc_choice = self._npc_gather_choice(target_id)
-            npc_action = "choose_cooperate" if npc_choice == "cooperate" else "choose_betray"
-            npc_result = self.adapter.execute_step(target_id, PlanStep(
-                action=npc_action, target_id="player", purpose="NPC gather choice",
-                parameters={"interaction_id": interaction_id, "team": ["player", target_id], "team_size": 2},
-            ))
-            self._record_action_event(npc_result, target_id)
-
-            # 结算前后玩家/队友库存快照，用于告诉前端资源变化
-            inv_before_player = dict(self.world_api.get_private_inventory("player") or {})
-            inv_before_npc = dict(self.world_api.get_private_inventory(target_id) or {})
-            settled = self.adapter.settle_gather(interaction_id, 2)
-            inv_after_player = dict(self.world_api.get_private_inventory("player") or {})
-            inv_after_npc = dict(self.world_api.get_private_inventory(target_id) or {})
-            def _delta(a, b):
-                return {"food": int(b.get("food", 0)) - int(a.get("food", 0)),
-                        "water": int(b.get("water", 0)) - int(a.get("water", 0))}
-            summary = {
-                "player_choice": player_choice,
-                "npc_choice": npc_choice,
-                "player": {
-                    "id": "player",
-                    "name": self._round3_agent_display_name("player"),
-                    "before": {"food": int(inv_before_player.get("food", 0)), "water": int(inv_before_player.get("water", 0))},
-                    "after": {"food": int(inv_after_player.get("food", 0)), "water": int(inv_after_player.get("water", 0))},
-                    "delta": _delta(inv_before_player, inv_after_player),
-                },
-                "teammate": {
-                    "id": target_id,
-                    "name": self._round3_agent_display_name(target_id),
-                    "before": {"food": int(inv_before_npc.get("food", 0)), "water": int(inv_before_npc.get("water", 0))},
-                    "after": {"food": int(inv_after_npc.get("food", 0)), "water": int(inv_after_npc.get("water", 0))},
-                    "delta": _delta(inv_before_npc, inv_after_npc),
-                },
-            }
+            original = self._round3_teams
+            planned, leftover = self._plan_gather_roster(allow_player_reassign=allow_player_reassign)
+            updated = [team for team in planned if team not in original]
+            checkpoint = deepcopy(self.world_api.export_snapshot())
             try:
-                self._record_gather_history(summary)
+                for team in updated:
+                    self._sync_gather_team(team)
             except Exception:
-                pass
-            self._round3_gather_completed = True
-            self._round3_gather_summary = json.loads(json.dumps(summary))
-            return {
-                "steps": [item.to_dict() for item in [formation, player_result, npc_result, *settled]],
-                "summary": summary,
-            }
+                self.world_api.import_snapshot(checkpoint)
+                raise
+            self._round3_teams = planned
+            self._round3_skipped = set(leftover)
+            for team in updated:
+                names = "、".join(self._round3_agent_display_name(actor) for actor in team["members"])
+                self._round3_append_message(sender_id="system", kind="system", content=f"补队名单：{names}")
+            for invite in self._round3_pending_invites.values():
+                if invite["status"] == "pending":
+                    invite.update(status="cancelled", reason="协商已结束，系统补齐队伍")
+
+    def _plan_gather_roster(self, *, allow_player_reassign):
+        planned = deepcopy(self._round3_teams)
+        occupied = self._team_membership(planned)
+        leftover = [actor for actor in self._round3_alive_agents() if actor not in occupied]
+        if len(leftover) == 1 and planned:
+            adjustable = sorted(
+                (team for team in planned if "player" not in team["members"] or allow_player_reassign),
+                key=lambda team: ("player" in team["members"], len(team["members"])),
+            )
+            if not adjustable:
+                raise ValueError("补队需要调整你的队伍，请确认后再执行")
+            team = adjustable[0]
+            if len(team["members"]) == 2:
+                team["members"].append(leftover.pop())
+                team["team_id"] = f"team_{uuid4().hex[:8]}"
+            else:
+                planned.remove(team)
+                leftover.extend(team["members"])
+        while len(leftover) >= 2:
+            size = 3 if len(leftover) in {3, 5} else 2
+            anchor = leftover[0]
+            def conflict(partners):
+                members = (anchor, *partners)
+                return sum(self._avoids_betrayer(observer, other)
+                           for observer in members if observer != "player"
+                           for other in members if other != observer)
+            partners = min(combinations(leftover[1:], size - 1), key=conflict)
+            members = [anchor, *partners]
+            planned.append({"team_id": f"team_{uuid4().hex[:8]}", "members": members, "formed_at": 0})
+            leftover = [actor for actor in leftover if actor not in members]
+        self._team_membership(planned)
+        return planned, leftover
+
+    def _sync_gather_team(self, team):
+        leader, *partners = team["members"]
+        result = self.world_api.do_form_team(leader, partners[0], team["team_id"],
+                                             team_size=len(team["members"]), members=partners)
+        if not result.success:
+            raise ValueError(result.reason)
+
+
+    def start_gather(self, target_id: str, player_choice: str, betray_target: str | None = None,
+                     game_instance_id: str | None = None, *, day=None, request_id=None) -> dict[str, Any]:
+        if player_choice not in {"cooperate", "betray"}:
+            raise ValueError("请选择合作或背叛")
+        with self._lock:
+            self._require_team_context(game_instance_id, day)
+            key = f"gather:{self.world_api.day}:{request_id}" if request_id else None
+            command = [target_id, player_choice, betray_target]
+            if key and key in self._request_results:
+                saved = self._request_results[key]
+                if saved["command"] != command:
+                    raise ValueError("请求编号已用于另一项搜集选择")
+                return saved["result"]
+            if self._round3_gather_completed:
+                raise ValueError("本回合已经完成过搜集，合作和背叛合计只能选择一次")
+            if self._round3_survivors_without_team():
+                raise ValueError("全员组队后才能开始搜集")
+            team = next((t for t in self._round3_teams if "player" in t["members"]), None)
+            allowed_targets = {team["team_id"]} if team else set()
+            if team and day is None:
+                allowed_targets.update(set(team["members"]) - {"player"})
+            if target_id not in allowed_targets:
+                raise ValueError("请选择玩家所在的队伍")
+            if betray_target is not None and betray_target not in set(team["members"]) - {"player"}:
+                raise ValueError("背叛目标必须是你的队友")
+            summary, results = self._settle_confirmed_teams(player_choice, betray_target)
+            result = {"summary": summary, "steps": results}
+            if key:
+                self._request_results[key] = {"command": command, "result": result}
+            self._autosave_snapshot_quietly()
+            return result
+
+    def _settle_confirmed_teams(self, player_choice=None, betray_target=None):
+        self._team_membership(self._round3_teams)
+        world = deepcopy(self.world_api.export_snapshot())
+        memory = self.adapter.integrated.planner.memory
+        history = memory.export_snapshot()
+        try:
+            result = self._apply_team_gather(player_choice, betray_target)
+        except Exception:
+            self.world_api.import_snapshot(world)
+            memory.restore_snapshot(history)
+            raise
+        self._round3_gather_completed = True
+        self._round3_gather_summary = result[0]
+        self._route_new_world_events()
+        if player_choice is None:
+            self._autosave_snapshot_quietly()
+        return result
+
+    def _apply_team_gather(self, player_choice, betray_target):
+        summary = None
+        visible_results = []
+        if self.world_api.is_night():
+            raise ValueError("夜间禁止搜集")
+        seen = set()
+        for team in self._round3_teams:
+            members = team["members"]
+            if (len(members) not in {2, 3} or len(set(members)) != len(members)
+                    or seen.intersection(members)
+                    or not all(self.world_api.is_alive(actor) for actor in members)):
+                raise ValueError("搜集队必须包含两到三名存活者")
+            seen.update(members)
+        for team in self._round3_teams:
+            members = team["members"]
+            choices, targets = [], {}
+            for actor in members:
+                partners = [member for member in members if member != actor]
+                if actor == "player":
+                    choice = player_choice or "cooperate"
+                    target = betray_target or partners[0]
+                else:
+                    ranked = self._round2_rank_partners(actor, partners)
+                    target = max(reversed(ranked), key=lambda partner: self._team_experience(actor, partner)[1])
+                    choice = self._npc_gather_choice(actor, target)
+                choices.append((actor, choice))
+                if choice == "betray":
+                    targets[actor] = target
+            for actor in members:
+                self.world_api.set_position(actor, 0, 0, "fog")
+            before = dict(self.world_api.get_private_inventory("player")) if "player" in members else None
+            results = self.world_api.do_gather_settle_direct(choices, len(members), betray_targets=targets)
+            if len(results) != len(members) or any(not result.success for result in results):
+                raise ValueError("一支队伍搜集失败，请重试")
+            memory = self.adapter.integrated.planner.memory
+            decisions = dict(choices)
+            for result in results:
+                if result.agent_id == "player":
+                    continue
+                partners = [actor for actor in members if actor != result.agent_id]
+                partner_names = "、".join(self._round3_agent_display_name(actor) for actor in partners)
+                outcomes = {"victim_of_alliance": "遭到合谋背叛", "cheated": "遭到队友独吞", "cooperate": "完成合作"}
+                outcome = outcomes.get(result.details["status"], "完成搜集")
+                betrayers = [actor for actor in partners if targets.get(actor) == result.agent_id]
+                cooperators = [actor for actor in partners
+                               if decisions[actor] == decisions[result.agent_id] == "cooperate"]
+                if betrayers:
+                    offenders = "、".join(self._round3_agent_display_name(actor) for actor in betrayers)
+                    outcome += f"。{offenders}选择背叛我"
+                if cooperators:
+                    allies = "、".join(self._round3_agent_display_name(actor) for actor in cooperators)
+                    outcome += f"。{allies}和我都选择了合作"
+                memory.add(
+                    result.agent_id, f"第 {self.world_api.day} 天与 {partner_names} 搜集，{outcome}。",
+                    tags=("team_result",), importance=7, participants=members,
+                    metadata={"betrayers": betrayers, "cooperators": cooperators,
+                              "team_id": team["team_id"], "day": self.world_api.day},
+                )
+            if before is not None:
+                after = self.world_api.get_private_inventory("player")
+                summary = {
+                    "team_id": team["team_id"],
+                    "player_choice": player_choice or "cooperate",
+                    "members": [{"id": actor, "name": self._round3_agent_display_name(actor), "choice": choice}
+                                for actor, choice in choices],
+                    "player": {"id": "player", "before": before, "after": after,
+                               "delta": {key: after[key] - before[key] for key in ("food", "water")}},
+                }
+                visible_results = [r.to_dict() for r in results if r.agent_id == "player"]
+        return summary, visible_results
+
 
     # ─────── Round 4 记录：把 Round 3 的合作/背叛结果留下，供 Round 4 群聊爆料 ───────
     def _record_gather_history(self, summary: dict) -> None:
@@ -1420,68 +1834,295 @@ class GameService:
             if len(self._gather_history) > 40:
                 self._gather_history = self._gather_history[-40:]
 
-    def round4_npc_speak(self, recent_messages: list[dict] | None = None) -> dict:
+    def round4_npc_speak(self, recent_messages: list[dict] | None = None,
+                         game_instance_id: str | None = None) -> dict:
         """让一个存活 NPC 在 Round 4 篝火群聊里自发说一句（有目的，有爆料）。
-        recent_messages: 前端传入的最近 6 条群聊上下文（{speaker, content}）。
+        recent_messages is accepted for compatibility. The server owns the transcript.
         返回 {ok, speaker_id, speaker_name, content}."""
+        with self._lock:
+            self._validate_game_instance(game_instance_id)
+            self._require_phase("篝火讨论", self._PHASES_BY_ROUND[4])
+            instance, day = self._game_instance_id, self.world_api.day
+            recent = self._game_progress["round4"]["group_messages"][-8:]
+            duty_only = self.night_status()["exile"] is not None
         alive = [aid for aid in self.agent_ids if self.world_api.is_alive(aid)]
         if not alive:
             return {"ok": False, "error": "no NPC alive"}
         speaker = random.choice(alive)
         name = self._round3_agent_display_name(speaker)
-        profile = self._NPC_PROFILES.get(speaker, {})
-        recent = recent_messages or []
         history_txt = "\n".join(f"{m.get('speaker','?')}: {m.get('content','')}" for m in recent[-6:]) or "（篝火刚点起，还没人开口）"
-        # 从 gather history 拼 speaker 的观察（他自己参与的合作/背叛结果）
-        gather_lines = []
-        for g in list(getattr(self, "_gather_history", []) or [])[-6:]:
-            p = g.get("player", {}); t = g.get("teammate", {})
-            if speaker == p.get("id") or speaker == t.get("id"):
-                other = t if speaker == p.get("id") else p
-                mine = p if speaker == p.get("id") else t
-                my_choice = g.get("player_choice") if speaker == p.get("id") else g.get("npc_choice")
-                other_choice = g.get("npc_choice") if speaker == p.get("id") else g.get("player_choice")
-                gather_lines.append(
-                    f"- 你和 {other.get('name')} 组队时，你选了「{my_choice}」，对方选了「{other_choice}」，"
-                    f"你食物变化 {mine.get('delta',{}).get('food',0):+d}、水变化 {mine.get('delta',{}).get('water',0):+d}。"
-                )
-            else:
-                # 旁观八卦（不确定信息，可以谎报）
-                gather_lines.append(
-                    f"- 你听说 {p.get('name')} 和 {t.get('name')} 组过队，但你不知道他们各自选了合作还是背叛。"
-                )
-        gather_context = "\n".join(gather_lines) or "（今天你没参与过组队搜集）"
-
         alive_names = "、".join(self._round3_agent_display_name(a) for a in ["player"] + alive if a != speaker)
-        system = self._SURVIVAL_GOAL_PREFIX + "\n" + (
-            f"你是《迷雾孤岛》里的 NPC {name}（{profile.get('age','?')}岁·{profile.get('role','')}）。"
-            f"性格：{profile.get('innate','')}。心态：{profile.get('currently','')}。\n"
-            "现在是第 X 天晚上，全体幸存者围在篝火，马上要投票流放一个人。"
+        system = (
+            f"{self._npc_role_prompt(speaker)}\n"
+            f"现在是第 {day} 天晚上，白天搜集早已结束，迷雾区已关闭。"
+            + ("现在只讨论今晚谁值班、为何适合或是否愿意值班。" if duty_only
+               else "现在只讨论是否流放、要不要支持某人、或今晚谁适合值班。")
+            + "白天经历只作为评价某人的依据，不提出下一次搜集、路线或组队安排。"
             "还活着的其他人：" + alive_names + "。\n"
-            "【你的一手信息（真实）】\n" + gather_context + "\n"
-            "【你可以做的事】揭发某人白天背叛了你（如果真的发生，用真数据显得可信）；"
-            "反过来诬告一个你想投票淘汰掉的人；替某个盟友辩护；哭穷让别人同情；"
-            "刺激两个人互咬转移火力。目标是把票引向对你威胁最大的人，同时避免自己成为被投的人。\n"
-            "输出：一句中文（15-50 字），自然口语化，别自我介绍，别说自己是 AI，"
+            "只能引用自己的经历或公开听到的说法。\n"
+            + self._memory_prompt_block([speaker], query="流放 值班 亲历背叛", night_only=True) + "\n"
+            "优先回应最近的提名、质疑或值班表态。输出一句与当前夜间议题有关的中文（15-50 字），自然口语化，别自我介绍，别说自己是 AI，"
             "别用 markdown/JSON。"
-        ) + self._INNER_PROMPT_SUFFIX
+        )
         user = f"最近群聊（最新在下面）：\n{history_txt}\n\n请以 {name} 的身份说一句，目的明确。"
-        reply = ""
         try:
-            reply = (self._chat_client.generate(system, user, json_mode=False, temperature=0.95) or "").strip()
-        except Exception:
-            reply = ""
-        if not reply:
-            fallbacks = [
-                f"我告诉你们，白天有人明摆着背叛队友，我不点名，你们心里有数。",
-                f"别投我，我今天资源都被人坑光了，再走我就真没意义了。",
-                f"要投就投那个装老实的，我看他眼神就不对。",
-                f"({name}摊手)大家心里都有本账，别当自己是圣人。",
-                f"我提议，先问问谁今天进过雾区，他们最清楚谁靠谱。",
-            ]
-            reply = random.choice(fallbacks)
-        inner_thought, spoken = self._split_inner_thought(reply)
-        return {"ok": True, "speaker_id": speaker, "speaker_name": name, "content": spoken, "inner_thought": inner_thought}
+            spoken, _, _ = self._generate_dialogue(system, [], user, name,
+                request_id=uuid4().hex, actor_id=speaker, phase="campfire",
+                deadline=monotonic() + 12, other_replies=[str(line.get("content", "")) for line in recent[-6:]],
+                duty_only=duty_only)
+        except ChatValidationError:
+            return {"ok": False}
+        if not self._is_night_discussion(spoken, duty_only=duty_only):
+            return {"ok": False}
+        with self._lock:
+            self._validate_game_instance(instance)
+            self._require_phase("篝火讨论", self._PHASES_BY_ROUND[4])
+            if (day != self.world_api.day or not self.world_api.is_alive(speaker)
+                    or duty_only != (self.night_status()["exile"] is not None)
+                    or recent != self._game_progress["round4"]["group_messages"][-8:]):
+                return {"ok": False}
+            self._append_campfire_line(name, spoken)
+            self._append_chat_log(kind="campfire", npc_id=speaker, npc_name=name, location_id="campfire",
+                                  payload={"npc_reply": spoken, "participants": sorted(self.world_api.alive_agents)})
+            self._autosave_snapshot_quietly()
+            return {"ok": True, "speaker_id": speaker, "speaker_name": name, "content": spoken,
+                    "history": list(self._game_progress["round4"]["group_messages"])}
+
+    def _append_campfire_line(self, speaker, content):
+        progress = self._game_progress["round4"]
+        progress["day"] = self.world_api.day
+        progress["group_messages"] = [*progress["group_messages"], {"speaker": speaker, "content": content}][-100:]
+
+    @staticmethod
+    def _mentions_gather_plan(spoken):
+        plan = r"组队|结伴|找队友|搜集|收集|采集|进雾|进迷雾|探险|找物资|找食物|找水"
+        intent = r"明早|明天|今晚|打算|计划|准备|可以|需要|建议|想要|再去|要去|去找|招募|谁愿意|要不要|得去"
+        return bool(re.search(
+            rf"(?:{intent})[^。！？；]{{0,18}}(?:{plan})"
+            rf"|(?:跟我|和我|咱们|我们)(?:一起)?(?:去)?(?:{plan})"
+            rf"|(?:{plan})[^。！？；]{{0,12}}(?:怎么分工|去哪|安排谁|去哪里)",
+            spoken,
+        ))
+
+    @classmethod
+    def _is_night_discussion(cls, spoken, *, duty_only=False):
+        topic = r"值班|守夜|站岗|轮班|放哨"
+        if not duty_only:
+            topic += r"|流放|放逐|投票|弃权|提名|赶走"
+        return bool(re.search(topic, spoken)) and not cls._mentions_gather_plan(spoken)
+
+    @staticmethod
+    def _player_is_exile_subject(message):
+        exile = r"(?:流放|放逐|赶出营地|逐出营地)"
+        return bool(re.search(r"(?:把我|将我).{0,8}" + exile + "|" + exile + r"我(?:[吧了啊嘛。！!？?，,]|$)", message))
+
+    def campfire_reply(self, message, game_instance_id):
+        with self._lock:
+            self._validate_game_instance(game_instance_id)
+            self._require_phase("篝火讨论", self._PHASES_BY_ROUND[4])
+            if not self.world_api.is_alive("player") or not message.strip() or len(message) > 500:
+                raise ValueError("当前无法发言，或发言超过 500 字")
+            day = self.world_api.day
+            alive = [actor for actor in self.agent_ids if self.world_api.is_alive(actor)]
+            if not alive:
+                raise ValueError("没有可回应的幸存者")
+            recent = self._game_progress["round4"]["group_messages"][-6:]
+            duty_only = self.night_status()["exile"] is not None
+            exile_question = not duty_only and bool(re.search(r"流放|放逐|赶出营地|逐出营地", message))
+            people = {actor: self._round3_agent_display_name(actor) for actor in alive}
+            subjects = self._dialogue_subjects(message, people)
+            quiet = sorted(alive, key=lambda actor: sum(line["speaker"] == people[actor] for line in recent))
+            speakers = list(dict.fromkeys([*subjects, *quiet]))[:3]
+            instance = self._game_instance_id
+            self._append_campfire_line("玩家", message)
+            self._autosave_snapshot_quietly()
+        lines = [{"speaker": "玩家", "content": message}]
+        deadline = monotonic() + 24
+        for index, speaker in enumerate(speakers):
+            remaining = deadline - monotonic()
+            if remaining < 1:
+                break
+            spoken, volunteer = self._generate_campfire_reply(
+                speaker, people, message, day, duty_only, exile_question,
+                [*recent, *lines[1:]], min(deadline, monotonic() + remaining / (len(speakers) - index)),
+            )
+            if spoken:
+                lines.append({"speaker": people[speaker], "content": spoken,
+                              "actor": speaker, "volunteer": volunteer})
+        with self._lock:
+            self._validate_game_instance(instance)
+            self._require_phase("篝火讨论", self._PHASES_BY_ROUND[4])
+            if day != self.world_api.day:
+                raise StaleGameSessionError("篝火讨论已更新，请重试")
+            if duty_only != (self.night_status()["exile"] is not None):
+                raise StaleGameSessionError("流放投票已结束，请在值班讨论中重新发言")
+            progress = self._game_progress["round4"]
+            replies = [line for line in lines[1:] if self.world_api.is_alive(line["actor"])]
+            for index, line in enumerate(replies):
+                actor, name, spoken, volunteer = line["actor"], line["speaker"], line["content"], line["volunteer"]
+                self._append_campfire_line(name, spoken)
+                if volunteer is not None and self.night_status()["duty"] is None:
+                    volunteers = [candidate for candidate in progress["volunteers"] if candidate != actor]
+                    if volunteer:
+                        volunteers.append(actor)
+                    progress["volunteers"] = volunteers
+                self._append_chat_log(kind="campfire", npc_id=actor, npc_name=name, location_id="campfire",
+                    payload={"npc_reply": spoken, "player_message": message if index == 0 else "",
+                             "visibility": "public", "participants": ["player", *alive]})
+            if not replies:
+                self._append_chat_log(kind="campfire", npc_id=None, npc_name="", location_id="campfire",
+                    payload={"npc_reply": "", "player_message": message, "visibility": "public",
+                             "participants": ["player", *alive]})
+            public_lines = [lines[0], *({"speaker": line["speaker"], "content": line["content"]} for line in replies)]
+            event = self.adapter.event_from_player_action("campfire_dialogue", actor_id="player", location_id="campfire",
+                payload={"day": day, "messages": public_lines, "visibility": "public",
+                         "participants": ["player", *alive], "memory_recipient_ids": alive,
+                         "description": f"第{day}天篝火。" + "。".join(
+                             f'{line["speaker"]}：{line["content"]}' for line in public_lines)})
+            self.adapter.handle_event(event, alive)
+            self._autosave_snapshot_quietly()
+            return {"messages": public_lines, "history": list(progress["group_messages"]),
+                    "volunteers": list(progress["volunteers"]), "reply_unavailable": not replies}
+
+    def _generate_campfire_reply(self, speaker, people, message, day, duty_only, exile_question, recent, deadline):
+        name = people[speaker]
+        persona = self._npc_role_prompt(speaker)
+        memory = self._memory_prompt_block([speaker], query="流放 值班 亲历背叛", night_only=True)
+        history = "\n".join(f'{line["speaker"]}：{line["content"][:120]}' for line in recent)
+        player_is_target = exile_question and self._player_is_exile_subject(message)
+        accusation = bool(re.search(r"背叛|独吞|抢走|骗走|出卖|偷了|偷走", message))
+        subjects = self._dialogue_subjects(message, people)
+        subject_names = [people[actor] for actor in subjects]
+        personally_addressed = speaker in subjects
+        system = (
+            f"{persona}\n第{day}天晚间篝火公开讨论。"
+            + ("流放已经结束，只讨论夜间值班。" if duty_only else
+               "玩家在说流放，你必须直接回应流放，说明赞成、反对或为什么还要听证据。" if exile_question else
+               "公开发言只讨论流放和夜间值班。")
+            + "搜集已经结束。白天的事只能作为已经发生的证词。不要邀请组队、定路线或安排未来搜集。"
+            "只引用自己的亲历或听到的公开说法，不编造其他小队的经历。"
+            "直接回应玩家最新发言，给出你自己的判断和理由。"
+            "如果已有其他人发言，可以赞成、反驳或补充，要给出你自己的理由，别重复他们。"
+            "用第一人称说一句中文，不公开你的私人库存和内心，不用自己的名字称呼自己。"
+        )
+        if player_is_target:
+            system += ("这句话里被提议流放的是玩家。你现在面对玩家说话，用「你」指玩家，"
+                       "用「我」表达你的立场。不要把玩家的挑衅当作你自己的提议。")
+        if accusation:
+            system += ("玩家正在报告一件事。先回应这项指控，可以追问经过、要求证据、辩解或说出亲历。"
+                       "把指控当作玩家的说法，不能当成已证实的事实。"
+                       "即使流放已经结束，也先回应指控，再讨论它与值班的关系。")
+            if subject_names:
+                system += f"这条指控涉及{'、'.join(subject_names)}。"
+        if personally_addressed:
+            system += (f"玩家说到的「{name}」就是你。涉及你的行为或是否由你值班时，"
+                       "请用「我」回答，站在自己的立场说话。")
+            if accusation:
+                system += "你可以解释、反驳、追问或在有亲历依据时承认。玩家的指控本身不能证明你做过这件事。"
+        if exile_question:
+            system += '只输出一个 JSON 对象，格式为 {"content":"你的发言"}。'
+        else:
+            system += ("只输出 JSON，content 是台词；仅在明确报名或撤回值班时，"
+                       "分别用 volunteer: true 或 false 表态。")
+        system += f"\n你的记忆仅供自己参考：\n{memory}\n最近公开讨论：\n{history}"
+        spoken, volunteer = "", None
+        for attempt in range(2):
+            remaining = deadline - monotonic()
+            if remaining < 1:
+                break
+            prompt = system
+            if attempt:
+                prompt += "\n上一条没有通过校验。直接回答玩家最新一句，只输出指定格式的 JSON。"
+                if personally_addressed:
+                    prompt += f"用「我」回答涉及你本人的事。不要把「{name}」写成第三人。"
+            try:
+                raw = self._chat_client.chat(build_chat_messages(prompt, [], message), json_mode=True,
+                                             temperature=0.5, timeout_seconds=remaining)
+                data = self._parse_llm_json_object(raw)
+                reply = strip_speaker_prefix(str(data.get("content") or ""), name)
+                valid, reason = validate_dialogue_reply(message, reply,
+                    [line["content"] for line in recent if line["speaker"] != "玩家"],
+                    speaker_names=tuple(people.values()))
+                if not valid:
+                    raise ValueError(reason)
+                if personally_addressed and (name in reply or (accusation and "我" not in reply)):
+                    raise ValueError("wrong_speaker_perspective")
+                if player_is_target and re.search(
+                    r"(?:流放|放逐|赶走|逐出营地)(?:了)?\s*(?:自己|我(?:自己|[吧了啊嘛。！!？?，,]|$))"
+                    r"|我(?:自己)?(?:不|也不)?(?:会|愿意|要|该|能|想|应当)?被(?:流放|放逐|赶走|逐出营地)",
+                    reply,
+                ):
+                    raise ValueError("wrong_exile_subject")
+                addresses_accusation = accusation and bool(re.search(
+                    r"背叛|独吞|抢走|骗走|出卖|偷|证据|谁看见|亲眼|经过|指控|冤枉|怎么回事|说清楚"
+                    r"|听听.{0,10}怎么说|气话|提名你|流放你", reply))
+                if accusation and not addresses_accusation:
+                    raise ValueError("missed_player_accusation")
+                if (self._mentions_gather_plan(reply)
+                    or (duty_only and re.search(r"(?:提议|支持|应该|同意).{0,6}(?:流放|放逐)", reply))
+                    or (not addresses_accusation and not self._is_night_discussion(reply, duty_only=duty_only))) or (
+                    exile_question and not re.search(r"流放|放逐|赶走|逐出|提名", reply)
+                ):
+                    raise ValueError("off_topic_night_dialogue")
+                stance = None if exile_question else data.get("volunteer")
+                if stance is not None and type(stance) is not bool:
+                    raise ValueError("invalid_volunteer_response")
+                if re.search(r"(?:不愿|不想|不能|不会|拒绝|无法|不去).{0,10}(?:值班|守夜)", reply):
+                    stance = False
+                spoken, volunteer = reply, None if exile_question else stance
+                break
+            except ValueError as exc:
+                logging.getLogger("game.chat").info("campfire rejected actor=%s reason=%s", speaker, exc)
+            except Exception as exc:
+                logging.getLogger("game.chat").warning("campfire actor=%s error=%s", speaker, exc)
+                break
+        return spoken, volunteer
+
+    def campfire_duty_ballot(self, player_vote, game_instance_id, day):
+        with self._lock:
+            key = self._night_request_key("duty", day, game_instance_id)
+            if key in self._request_results:
+                return deepcopy(self._request_results[key])
+            self._require_phase("值班投票", self._PHASES_BY_ROUND[4])
+            if self.night_status()["exile"] is None:
+                raise ValueError("请先完成流放投票或提交弃权")
+            alive = sorted(self.world_api.alive_agents)
+            if len(alive) < SHIFT_COUNT or "player" not in alive:
+                raise ValueError("当前无法进行值班投票")
+            if player_vote not in alive:
+                raise ValueError("请选择一名存活的值班候选人")
+            progress = self._game_progress["round4"]
+            ballots = [{"voter": "player", "target": player_vote}]
+            for voter in alive:
+                if voter == "player":
+                    continue
+                target = self._npc_duty_vote(voter, alive, progress["volunteers"])
+                ballots.append({"voter": voter, "target": target})
+            volunteers = [ballot["voter"] for ballot in ballots if ballot["voter"] == ballot["target"]]
+            candidates = [actor for actor in alive if actor not in volunteers]
+            votes = {actor: sum(ballot["target"] == actor for ballot in ballots) for actor in alive}
+            if len(volunteers) > SHIFT_COUNT:
+                duty = random.sample(volunteers, SHIFT_COUNT)
+            else:
+                random.shuffle(candidates)
+                candidates.sort(key=votes.__getitem__, reverse=True)
+                duty = [*volunteers, *candidates[:SHIFT_COUNT - len(volunteers)]]
+            progress.update(duty=duty, duty_ready=True, duty_vote_results=votes,
+                            duty_vote_open=False, player_duty_vote=player_vote,
+                            volunteers=volunteers, player_volunteer=player_vote == "player")
+            result = {"duty": duty, "votes": votes, "ballots": ballots, "volunteers": volunteers}
+            self._remember_ballots("duty", ballots)
+            self._request_results[key] = result
+            self._autosave_snapshot_quietly()
+            return deepcopy(result)
+
+    def _npc_duty_vote(self, voter, alive, stated_volunteers):
+        if voter in stated_volunteers:
+            return voter
+        stock = self.world_api.get_private_inventory(voter)
+        if stock["food"] >= 2 and stock["water"] >= 2 and random.random() < 0.25:
+            return voter
+        return self._choose_night_vote_target(voter, [actor for actor in alive if actor != voter], duty=True)
 
     def invite_companion_move(self, target_id: str, destination: str) -> list[dict[str, Any]]:
         """Invite one NPC to travel with the player to a legal island zone."""
@@ -1509,13 +2150,44 @@ class GameService:
             self.adapter.handle_event(reply, [target_id])
             return [player_move.to_dict(), npc_move.to_dict(), reply.to_dict()]
 
-    def _npc_gather_choice(self, agent_id: str) -> str:
+    def _npc_gather_choice(self, agent_id: str, target_id: str = "player") -> str:
         state = self.adapter.integrated.system.get_state(agent_id)
-        relationship = state.relationships.get("player")
+        relationship = state.relationships.get(target_id)
         trust = relationship.trust if relationship else 0.5
         suspicion = relationship.suspicion if relationship else 0.0
         fear = state.emotions.get("fear", 0.0)
-        return "betray" if suspicion + fear > trust + 0.25 else "cooperate"
+        cooperation, betrayals = self._team_experience(agent_id, target_id)
+        threshold = self.NPC_BETRAYAL_THRESHOLDS.get(agent_id, 0.18)
+        threshold += (0.5 - trust) * 0.25 + suspicion * 0.2 + fear * 0.10
+        threshold += 0.12 * min(betrayals, 3) - 0.05 * min(cooperation, 3)
+        return "cooperate" if self.world_api.roll_gather_decision() > max(0.03, min(0.85, threshold)) else "betray"
+
+    def _team_experience(self, actor: str, candidate: str) -> tuple[int, int]:
+        """Count only outcomes known to the NPC, including older save records."""
+        cooperation = betrayals = 0
+        for record in self.adapter.integrated.planner.memory.list_for_agent(actor):
+            if "team_result" not in record.tags or not {actor, candidate}.issubset(record.participants):
+                continue
+            if candidate in record.metadata.get("betrayers", ()):
+                betrayals += 1
+            elif candidate in record.metadata.get("cooperators", ()):
+                cooperation += 1
+            elif "cooperators" not in record.metadata and "完成合作" in record.summary:
+                # A legacy success can include someone who attempted a failed betrayal.
+                # Count it only when the world record confirms everyone cooperated.
+                day = record.metadata.get("day")
+                groups = self.world_api.world_state.gather_log.get(day, ())
+                if any(group.get("mode") == "all_cooperate"
+                       and set(group["team"]) == set(record.participants) for group in groups):
+                    cooperation += 1
+        recorded_harm = sum(candidate in self._gather_offenders(group, actor)
+                            for groups in self.world_api.world_state.gather_log.values() for group in groups
+                            if actor in group["team"])
+        return cooperation, max(betrayals, recorded_harm)
+
+    def _avoids_betrayer(self, actor, candidate):
+        cooperation, betrayals = self._team_experience(actor, candidate)
+        return betrayals >= 2 and betrayals >= cooperation
 
     def _record_action_event(self, result: Any, agent_id: str) -> None:
         if agent_id in self.adapter.integrated.system.list_agents():
@@ -1615,6 +2287,7 @@ class GameService:
                 "env": env_info.get("config", {}),
                 "env_has_key": env_info.get("has_key", False),
                 "model_status": env_info.get("model_status", {}),
+                "local_model_status": env_info.get("local_model_status", {}),
             }
 
     def save_dev_config(self, payload: dict) -> dict:
@@ -1669,10 +2342,12 @@ class GameService:
             out = {"ok": True}
             if warnings:
                 out["warnings"] = warnings
+            elif isinstance(env_cfg, dict):
+                out["model_config"] = self.get_env_config()
             return out
 
     # 默认 prompt 模板（供前端展示"重置"用）；实际调用位置若 override 非空则使用之
-    _DEFAULT_CHAT_PROMPT_TEMPLATE = """【世界观】迷雾孤岛：一片被有毒浓雾笼罩的荒岛，走出居住区就会中毒。岛上有4个地点：residential(居住区，安全)、square(广场，公共集会)、fog(毒雾区，搜集资源但可能中毒)、campfire(篝火，夜晚投票淘汰1人)。救援船只在第5天清晨到达，船上只有2个名额。资源(食物/水)每天消耗，不够就会饿死。你必须活下来，并且争取上船。
+    _DEFAULT_CHAT_PROMPT_TEMPLATE = """【世界观】迷雾孤岛。白天可以组队进入迷雾搜集，夜晚禁止进入。第 5 天清晨有一艘救援船，只有两个名额。
 
 【你的身份】你是{name}，{age}岁。
 - 天生性格：{innate}
@@ -1791,23 +2466,57 @@ class GameService:
         self._npc_data_path.write_text(_j.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # ─────── LLM 调用日志 ───────
+    def _load_llm_log_locked(self):
+        path = self.snapshot_path.with_name(self.snapshot_path.name + ".llm-log.json")
+        if path != self._loaded_llm_log_path:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+                self._llm_log = [entry for entry in data if isinstance(entry, dict)][-self._llm_log_max:]
+            except (OSError, ValueError, TypeError):
+                self._llm_log = []
+                logging.getLogger("game.llm").warning("Unable to restore local LLM call log", exc_info=True)
+            self._loaded_llm_log_path = path
+        return path
+
+    def _write_llm_log_locked(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self._llm_log, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+
+    def _record_llm_call(self, entry):
+        with self._llm_log_lock:
+            path = self._load_llm_log_locked()
+            self._llm_log.append(entry)
+            del self._llm_log[:-self._llm_log_max]
+            try:
+                self._write_llm_log_locked(path)
+            except (OSError, TypeError, ValueError):
+                logging.getLogger("game.llm").warning("Unable to save local LLM call log", exc_info=True)
+
     def get_llm_log(self, limit: int = 50) -> dict:
-        with self._lock:
-            log = list(self._llm_log)
-        return {"ok": True, "entries": log[-limit:]}
+        with self._llm_log_lock:
+            self._load_llm_log_locked()
+            return {"ok": True, "entries": self._llm_log[-max(1, min(limit, self._llm_log_max)):]}
 
     def clear_llm_log(self) -> dict:
-        with self._lock:
+        with self._llm_log_lock:
+            path = self._load_llm_log_locked()
             self._llm_log.clear()
+            self._write_llm_log_locked(path)
         return {"ok": True}
 
     # ─────── .env 读写 ───────
     def get_env_config(self) -> dict:
         env_path = ROOT / ".env"
         cfg = {
+            "LLM_PROVIDER": "local",
+            "OPENAI_API_BASE": "https://api.openai.com/v1",
+            "OPENAI_CHAT_MODEL": "",
+            "OPENAI_API_KEY": "",
             "LLM_MODEL_CONFIG": "config/model.json",
-            "LLM_MODEL_PATH": "models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            "LLM_MODEL_SEARCH_DIRS": "models",
+            "LLM_MODEL_PATH": "",
+            "LLM_MODEL_SEARCH_DIRS": "",
             "LLM_RUNTIME_DIR": "runtime/llama.cpp",
             "LLM_EXECUTABLE_PATH": "",
             "LLM_RUNTIME_URL": "",
@@ -1845,11 +2554,25 @@ class GameService:
                 llm_status = self._chat_client.model_status()
         except Exception as exc:
             llm_status = {"error": f"{type(exc).__name__}: {exc}"}
-        return {"ok": True, "config": cfg, "has_key": False, "model_status": llm_status}
+        for key in cfg:
+            cfg[key] = os.environ.get(key, cfg[key])
+        has_key = bool(cfg.pop("OPENAI_API_KEY"))
+        local_status = llm_status
+        if cfg["LLM_PROVIDER"] == "api":
+            try:
+                local_status = LLMManager(LLMConfig.from_env()).model_status()
+            except Exception as exc:
+                local_status = {"error": str(exc)}
+        return {"ok": True, "config": cfg, "has_key": has_key, "model_status": llm_status,
+                "local_model_status": local_status}
 
     def save_env_config(self, cfg: dict) -> dict:
         env_path = ROOT / ".env"
         allowed = [
+            "LLM_PROVIDER",
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "OPENAI_CHAT_MODEL",
             "LLM_MODEL_CONFIG",
             "LLM_MODEL_PATH",
             "LLM_MODEL_SEARCH_DIRS",
@@ -1873,14 +2596,10 @@ class GameService:
             "LLM_TIMEOUT_SECONDS",
         ]
         legacy_llm_keys = {
-            "OPENAI_API_BASE",
-            "OPENAI_API_KEY",
-            "OPENAI_CHAT_MODEL",
             "OPENAI_TIMEOUT_SECONDS",
             "OPENAI_MAX_RETRIES",
             "OPENAI_RETRY_BACKOFF_SECONDS",
             "OPENAI_JSON_MODE",
-            "LLM_PROVIDER",
             "LOCAL_LLM_API_KEY",
             "LOCAL_LLM_API_BASE",
             "LOCAL_LLM_MODEL",
@@ -1900,7 +2619,7 @@ class GameService:
                         continue
                     k, v = stripped.split("=", 1)
                     key = k.strip()
-                    if key not in allowed and key not in legacy_llm_keys:
+                    if key not in legacy_llm_keys:
                         preserved[key] = v.strip()
         except Exception:
             pass
@@ -1908,20 +2627,29 @@ class GameService:
         for k in allowed:
             if k in cfg and isinstance(cfg[k], str):
                 v = cfg[k].strip()
+                if not v and k == "OPENAI_API_KEY":
+                    continue
+                if "\n" in v or "\r" in v:
+                    return {"ok": False, "error": f"{k} 必须为单行"}
                 merged[k] = v
         lines = [f"{k}={v}" for k, v in merged.items() if v]
-        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        # 立即刷新环境变量并重建 client
-        for k in legacy_llm_keys:
-            os.environ.pop(k, None)
-        for k in allowed:
-            if k in merged:
-                os.environ[k] = merged[k]
+        previous = {key: os.environ.get(key) for key in allowed}
         try:
+            for key in allowed:
+                if key in merged:
+                    os.environ[key] = merged[key].strip('"').strip("'")
             new_client = LLMManager()
-            self._chat_client = _LLMLogWrapper(new_client, self)
+            temporary = env_path.with_suffix(".env.tmp")
+            temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            temporary.replace(env_path)
         except Exception as exc:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
             return {"ok": False, "error": f"新配置初始化 LLM 客户端失败：{exc}"}
+        self._chat_client._inner = new_client
         return {"ok": True}
 
     def chat_talk(
@@ -1929,98 +2657,273 @@ class GameService:
         npc_id: str,
         message: str,
         game_instance_id: str | None = None,
+        *,
+        preset_id: str | None = None,
+        message_id: str | None = None,
     ) -> dict[str, Any]:
         """Player talks to NPC; NPC responds via LLM with persona awareness."""
-        return self._chat_talk_locked(npc_id, message, game_instance_id)
+        return self._chat_talk_locked(npc_id, message, game_instance_id, preset_id, message_id)
 
     def _validate_game_instance(self, game_instance_id: str | None) -> None:
         if game_instance_id is not None and game_instance_id != self._game_instance_id:
             raise StaleGameSessionError("The chat request belongs to an older game instance")
 
     def _chat_talk_locked(
-        self,
-        npc_id: str,
-        message: str,
-        game_instance_id: str | None,
+        self, npc_id: str, message: str, game_instance_id: str | None,
+        preset_id: str | None = None, message_id: str | None = None,
     ) -> dict[str, Any]:
-        """Validate first, then revalidate before writing a generated reply."""
+        if not message.strip() or len(message) > 600:
+            raise ValueError("请输入 1 至 600 字的对话")
+        if message_id is not None and (not isinstance(message_id, str) or not 1 <= len(message_id) <= 100):
+            raise ValueError("无效的对话消息编号")
         with self._lock:
             self._validate_game_instance(game_instance_id)
+            instance, day = self._game_instance_id, self.world_api.day
+            cached = self._committed_chat(message_id, npc_id, message, preset_id)
+            if cached:
+                return cached
             self._require_round1_chat_phase()
             self._validate_player_chat_target("player", npc_id)
-        profile = self._NPC_PROFILES[npc_id]
-        name = npc_display_name(profile)
-        location_id = (self.world_api.get_position(npc_id) or {}).get("location_id", "residential")
-        day = self.world_api.day
-        alive = len(self.world_api.alive_agents)
-        inv = self.world_api.get_private_inventory(npc_id)
-        ctx = {
-            "name": name, "age": profile.get("age", "?"),
-            "innate": profile.get("innate", ""), "learned": profile.get("learned", ""),
-            "currently": profile.get("currently", ""), "lifestyle": profile.get("lifestyle", ""),
-            "backstory": profile.get("backstory", ""),
-            "day": day, "location_id": location_id, "alive": alive,
-            "food": inv.get("food", 0), "water": inv.get("water", 0),
-            "player_profile": self._player_display_style(),
-            "memory_block": self._memory_prompt_block([npc_id]),
-        }
-        system = self._render_prompt("chat_prompt_template", self._DEFAULT_CHAT_PROMPT_TEMPLATE, ctx)
-        # 把玩家 profile 也补充进去（默认模板里没写占位符，直接追加一行更保险）
-        if "{player_profile}" not in (self._dev_overrides.get("chat_prompt_template") or ""):
-            system = system + "\n\n【玩家信息】" + self._player_display_style()
-        if "{memory_block}" not in (self._dev_overrides.get("chat_prompt_template") or ""):
-            system = system + (
-                "\n\n【你的近期记忆】\n"
-                + str(ctx["memory_block"])
-                + "\n请先参考这些记忆再回答。若玩家提到过去的对话、承诺、态度或资源线索，要自然承认并延续；不要表现得像第一次见面。"
+            if preset_id is not None and (day != 1 or preset_id not in ("arrival", "perspective", "other_survivor")):
+                raise ValueError("无效的教程问题")
+            recent = self.chat_history(kind="player_npc", npc_id=npc_id, limit=4)
+            last_id = recent[-1]["id"] if recent else None
+            profile = self._NPC_PROFILES[npc_id]
+            name = npc_display_name(profile)
+            location_id = (self.world_api.get_position(npc_id) or {}).get("location_id", "residential")
+            people = {actor: npc_display_name(data) for actor, data in self._NPC_PROFILES.items() if actor != npc_id}
+            subjects = self._dialogue_subjects(message, people)
+            previous_topic = ""
+            if not subjects and self._is_short_dialogue_followup(message):
+                for turn in reversed(recent):
+                    if not self._is_short_dialogue_followup(turn["player_message"]):
+                        previous_topic = turn["player_message"]
+                        subjects = self._dialogue_subjects(previous_topic, people)
+                        break
+            named = tuple(people[actor] for actor in subjects)
+            memory = self._memory_prompt_block([npc_id], query=" ".join([message, *subjects]))
+            inventory = self.world_api.get_private_inventory(npc_id)
+            ctx = dict(profile, name=name, day=day, location_id=location_id,
+                       alive=len(self.world_api.alive_agents), food=inventory.get("food", 0),
+                       water=inventory.get("water", 0), player_profile=self._player_display_style(),
+                       memory_block=memory)
+            override = self._dev_overrides.get("chat_prompt_template")
+            system = (
+                self._render_prompt("chat_prompt_template", self._DEFAULT_CHAT_PROMPT_TEMPLATE, ctx)
+                if override else
+                f"今天第{day}天，第5天清晨救援，只有两个名额。{ctx['player_profile']}"
             )
-        system = self._SURVIVAL_GOAL_PREFIX + "\n" + system + self._INNER_PROMPT_SUFFIX
-        user = f"玩家(另一名幸存者)走到你面前说：「{message}」\n请以{name}的身份回复。"
-        try:
-            reply = self._chat_client.generate(system, user, json_mode=False, temperature=0.85)
-            reply = (reply or "").strip()
-            if not reply:
-                raise ValueError("empty reply")
-        except Exception as exc:
-            import logging as _lg
-            _lg.getLogger("game.chat").warning("chat_talk LLM failed npc=%s err=%s", npc_id, exc)
-            reply = self._fallback_chat_reply(npc_id)
-        inner_thought, spoken = self._split_inner_thought(reply)
-        # 只有 spoken 会被其他 NPC / 历史消费；inner_thought 单独回给玩家
+            if not override or "{memory_block}" not in override:
+                system += f"\n【你的近期记忆】\n{memory}\n参考这些记录，不要表现得像第一次见面。"
+            facts = self._dialogue_facts(npc_id, message, subjects, people)
+            system += (
+                f"\n【当前可知事实】\n{facts}\n"
+                "直接回答最后一句。简短确认就接着上一轮，重新点名就换人。问人的行为就谈人，不要答成地点环境。"
+                "旧台词只是当时的说法，不是事实。没见过就说不知道，不要编造目击。允许隐瞒和主观判断。"
+                "组队只是意向，谈交易不代表成交。只写自己说出口的短句，不写姓名标签或内心。"
+            )
+            if named:
+                system += f"\n这次要谈{'、'.join(named)}，回复中写出所问人物姓名。"
+            if previous_topic:
+                system += f"\n玩家正在追问「{previous_topic[:160]}」，补充一个相关细节，别只说「是的」。"
+            topic = previous_topic or message
+            arrival_question = bool(re.search(r"(怎么|如何|为什么|经过).{0,10}(来|到|上|登).{0,5}(岛|这里)|怎么被困", topic))
+            arrival_fact = ""
+            if arrival_question:
+                backstory = profile.get("backstory", "")
+                clauses = re.split(r"。", backstory)
+                arrival_fact = next((clause for clause in clauses if re.search(
+                    r"上岛|来到|逃到|漂流|撤离|采风|团建|海边|流落", clause)), "")
+                if arrival_fact:
+                    system = (
+                        f"关于上岛，已知的经过只有「{arrival_fact}」。"
+                        "用第一人称和中文口语复述这段实际经过，保留关键起因和方式。"
+                        "只说一两句，不补写意外、交通工具或同行者，不写角色标签。"
+                    )
+                    if previous_topic:
+                        system += "\n玩家在追问上岛经过，补充上述经历里的一个具体细节。"
+            evidence_gap = ""
+            if "缺乏区分依据" in facts:
+                evidence_gap = "目前没有唯一体力最差的人，不能点名。"
+            elif named and re.search(r"靠谱|共事|干活", message) and "没有与" in facts:
+                evidence_gap = f"你还没和{'、'.join(named)}一起干过活，无法评价实际配合。"
+            elif named and re.search(r"打得过|打不过|能不能打", message):
+                evidence_gap = f"你没见过{'、'.join(named)}交手，不知道谁能赢。"
+            elif re.search(r"反常|行为.{0,8}不对劲", message) and not self.world_api.world_state.gather_log:
+                evidence_gap = f"目前没有观察到{'、'.join(named) if named else '任何人'}的具体异常举动。"
+            if evidence_gap:
+                system += f"\n要表达的情况是「{evidence_gap}」。先用自己的口吻说清依据，再给一个谨慎看法。"
+            asks_team = bool(re.search(r"组队|同行|搭伙|一起.{0,6}(?:搜集|收集|进雾|找物资)|结盟", topic))
+            if asks_team:
+                system += (
+                    '\n只返回 JSON 对象，格式 {"content":"对玩家说的话","team_intent":true}。'
+                    "明确答应与玩家组队填 true，拒绝或撤回填 false，未承诺填 null。"
+                )
+            system = self._npc_role_prompt(npc_id) + "\n" + system
+
+        spoken, source, team_intent = self._generate_dialogue(
+            system, recent, message, name, named, request_id=message_id or uuid4().hex,
+            actor_id=npc_id, phase="private", followup=bool(previous_topic),
+            evidence_gap=evidence_gap, arrival_fact=arrival_fact, asks_team=asks_team,
+        )
         with self._lock:
-            # Reset/load may have completed while the model call was in flight.
-            self._validate_game_instance(game_instance_id)
+            self._validate_game_instance(instance)
+            cached = self._committed_chat(message_id, npc_id, message, preset_id)
+            if cached:
+                return cached
             self._require_round1_chat_phase()
             self._validate_player_chat_target("player", npc_id)
-        # The generated reply is the only NPC utterance for this interaction.
-        # Event, memory, history, snapshot, and HTTP response all reuse it.
-            talked = set(self._game_progress["talked_npc_ids"])
-            self._record_player_npc_chat_event(
-                npc_id=npc_id,
-                player_id="player",
-                location_id=location_id,
-                player_message=message,
-                reply=spoken,
-            )
-            self._append_chat_log(
-                kind="player_npc",
-                npc_id=npc_id,
-                npc_name=name,
-                location_id=location_id,
-                payload={"player_message": message, "npc_reply": spoken, "inner_thought": inner_thought},
-            )
-            talked.add(npc_id)
+            latest = self.chat_history(kind="player_npc", npc_id=npc_id, limit=1)
+            if day != self.world_api.day or last_id != (latest[-1]["id"] if latest else None):
+                raise StaleGameSessionError("对话上下文已更新，请重试")
+            self._record_player_npc_chat_event(npc_id=npc_id, player_id="player",
+                location_id=location_id, player_message=message, reply=spoken, team_intent=team_intent)
+            self._append_chat_log(kind="player_npc", npc_id=npc_id, npc_name=name,
+                location_id=location_id, payload={"player_message": message, "npc_reply": spoken,
+                    "message_id": message_id, "preset_id": preset_id, "source": source,
+                    "team_intent": team_intent})
+            talked = set(self._game_progress["talked_npc_ids"]) | {npc_id}
             self._game_progress["talked_npc_ids"] = sorted(talked)
-            self._game_progress["round_completed"][0] = (
-                len(talked) >= self.ROUND1_REQUIRED_TALKS
-            )
-            progress = json.loads(json.dumps(self._game_progress))
-        result = {
-            "ok": True, "npc_id": npc_id, "npc_name": name,
-            "message": message, "reply": spoken, "inner_thought": inner_thought,
-            "progress": progress,
+            self._game_progress["round_completed"][0] = len(talked) >= self.ROUND1_REQUIRED_TALKS
+            if preset_id is not None:
+                answers = self._game_progress["asked_presets"].setdefault(npc_id, [])
+                key = "preset:" + preset_id
+                if key not in answers:
+                    answers.append(key)
+            if message_id is not None or preset_id is not None:
+                self._autosave_snapshot_quietly()
+            return self._chat_result(self._chat_log[-1])
+
+    def _chat_result(self, entry):
+        return {"ok": True, "npc_id": entry["npc_id"], "npc_name": entry["npc_name"],
+                "message": entry["player_message"], "reply": entry["npc_reply"],
+                "source": entry.get("source", "history"),
+                "team_intent": entry.get("team_intent"),
+                "progress": json.loads(json.dumps(self._game_progress))}
+
+    def _committed_chat(self, message_id, npc_id, message, preset_id):
+        if message_id is None:
+            return None
+        for entry in reversed(self._chat_log):
+            if entry.get("kind") == "player_npc" and entry.get("message_id") == message_id:
+                if (entry["npc_id"], entry["player_message"], entry.get("preset_id")) != (npc_id, message, preset_id):
+                    raise ValueError("消息编号已用于另一条对话")
+                return self._chat_result(entry)
+        return None
+
+    @staticmethod
+    def _is_short_dialogue_followup(text):
+        return bool(re.fullmatch(r"\s*(?:当然|是啊|对|嗯|然后呢|他呢|她呢)[。？！!?\s]*", text))
+
+    @staticmethod
+    def _dialogue_subjects(message, people):
+        return [actor for actor, name in people.items()
+                if name in message or re.search(rf"(?<!\w){re.escape(actor)}(?!\w)", message, re.ASCII)]
+
+    def _dialogue_facts(self, npc_id, message, subjects, people):
+        facts = [f"{people[actor]}的公开身份：{self._NPC_PROFILES[actor]['role']}" for actor in subjects]
+        if re.search(r"体力|掉队|走不动|撑不住", message):
+            facts.append(self._stamina_observation(npc_id))
+        for actor in subjects:
+            shared_days = [day for day, groups in self.world_api.world_state.gather_log.items()
+                           if any({npc_id, actor}.issubset(group["team"]) for group in groups)]
+            if shared_days:
+                days = "、".join(map(str, shared_days))
+                facts.append(f"你和{people[actor]}一起搜集过，日期是第{days}天。")
+            else:
+                facts.append(f"你没有与{people[actor]}共同搜集的记录。不能用职业推断实际表现。")
+            relation = self.adapter.integrated.system.get_state(npc_id).relationships.get(actor)
+            if relation:
+                facts.append(f"你对{people[actor]}的态度：信任{relation.trust:.2f}、好感{relation.affinity:.2f}、戒心{relation.suspicion:.2f}。")
+        return "\n".join(facts) or "有明确记忆才引用具体事件，缺乏目击时只表达看法。"
+
+    def _generate_dialogue(self, system, recent, message, speaker, named=(), *,
+                           request_id, actor_id, phase, deadline=None, followup=False,
+                           evidence_gap="", arrival_fact="", asks_team=False, other_replies=(), duty_only=False):
+        logger = logging.getLogger("game.chat")
+        started = monotonic()
+        deadline = deadline if deadline is not None else started + 28
+        recent_replies = [turn["npc_reply"] for turn in recent] + list(other_replies)
+        names = tuple(npc_display_name(profile) for profile in self._NPC_PROFILES.values())
+        reason = "deadline"
+        corrections = {
+            "repeated_reply": "不要复述任何人刚才的台词。按你自己的角色设定，从另一个具体角度回应。",
+            "missed_named_subject": "写出最新问题所问的姓名，回答对应人物。",
+            "echo": "直接作答，不要重复对方的问题。",
+            "empty_followup": "补充前一话题中的具体细节，别只确认。",
+            "unsupported_certainty": "先说明你无法确定，然后说明缺乏什么依据。",
+            "unsupported_arrival": "按设定说出起因和经过，省略没有依据的细节。",
+            "off_topic_night_dialogue": "只聊当前流放或值班议题，去掉安排组队或搜集的内容。",
         }
-        return result
+        for attempt in range(2):
+            remaining = deadline - monotonic()
+            if remaining < 1:
+                break
+            correction = corrections.get(reason, "只写自己说出口的一两句话。") if attempt else ""
+            retry_question = message
+            if attempt and evidence_gap:
+                retry_question = f"把「{evidence_gap}」用你的第一人称口语说给我听，只说一句。"
+            if attempt and arrival_fact:
+                retry_question = f"把这段上岛经历改成你自己的口语，不补写细节：{arrival_fact}。"
+            messages = build_chat_messages(system + "\n" + correction,
+                recent if not attempt else (recent[-1:] if followup and not arrival_fact else []),
+                retry_question)
+            try:
+                raw = self._chat_client.chat(messages, json_mode=asks_team,
+                                              temperature=(0.65 if not attempt else 0.75) if phase == "team_chat"
+                                              else (0.55 if not attempt else 0.3),
+                                              timeout_seconds=remaining)
+            except Exception as exc:
+                logger.warning("dialogue request=%s actor=%s phase=%s source=inference_failed elapsed=%.2fs error=%s",
+                               request_id, actor_id, phase, monotonic() - started, type(exc).__name__)
+                break
+            team_intent = None
+            if asks_team:
+                try:
+                    data = self._parse_llm_json_object(raw)
+                    raw = data.get("content")
+                    team_intent = self._team_intent_value(data.get("team_intent"), str(raw or ""))
+                except ValueError:
+                    raw = ""
+            spoken = strip_speaker_prefix(raw if isinstance(raw, str) else "", speaker)
+            if monotonic() >= deadline:
+                break
+            valid, reason = validate_dialogue_reply(message, spoken, recent_replies,
+                mentioned_names=named, speaker_names=names)
+            if valid and phase == "campfire" and not self._is_night_discussion(spoken, duty_only=duty_only):
+                valid, reason = False, "off_topic_night_dialogue"
+            if valid and followup and len(re.findall(r"\w", spoken)) < 8:
+                valid, reason = False, "empty_followup"
+            if valid and evidence_gap and not re.search(
+                r"不清楚|不知道|拿不准|说不准|说不好|说不清|不确定|无法|不能|没见|没注意|没发现|没观察|没看|看不出|还没有|目前看|不敢|没一起|不熟|不太了解|难说|难判断|不好说|未必|没法|很难|没和|没把握|没有|没遇",
+                spoken,
+            ):
+                valid, reason = False, "unsupported_certainty"
+            if valid and arrival_fact:
+                for invented in ("飞机", "坠机", "战斗", "船难", "导师没来", "商业旅行",
+                                 "唯一幸存者", "河流", "沿着海岸", "海岸线", "避风", "迷失方向",
+                                 "跳进水", "漂流", "漂泊", "毒雾感染", "被前军医"):
+                    if invented in spoken and invented not in arrival_fact:
+                        valid, reason = False, "unsupported_arrival"
+                        break
+            if valid:
+                source = "offline" if isinstance(self._chat_client._inner, SafeFallbackClient) else "model"
+                logger.info("dialogue request=%s actor=%s phase=%s source=%s elapsed=%.2fs",
+                            request_id, actor_id, phase, source, monotonic() - started)
+                return spoken, source, team_intent
+            logger.info("dialogue request=%s actor=%s phase=%s source=validation_rejected reason=%s elapsed=%.2fs",
+                        request_id, actor_id, phase, reason, monotonic() - started)
+        raise ChatValidationError("DIALOGUE_UNAVAILABLE", "这次没有生成有效回复，请重试。", HTTPStatus.SERVICE_UNAVAILABLE)
+
+    @staticmethod
+    def _team_intent_value(value, spoken):
+        if re.search(r"(?:不愿|不想|拒绝|不打算).{0,10}(?:组队|合作|一起|同行)", spoken):
+            return False
+        if isinstance(value, str):
+            value = {"true": True, "false": False}.get(value.strip().lower())
+        if value is None and re.search(r"^(?:我)?愿意.{0,12}(?:组队|合作|同行|进雾)", spoken):
+            return True
+        return value if type(value) is bool else None
 
     def _validate_player_chat_target(self, player_id: str, npc_id: str) -> None:
         """Reject invalid chat targets before any LLM or game-state side effect."""
@@ -2080,7 +2983,7 @@ class GameService:
             f"- 性格：{profile_b.get('innate', '')}\n"
             f"- 经历：{profile_b.get('learned', '')}\n"
             f"- 心态：{profile_b.get('currently', '')}\n\n"
-            f"两人在{loc}相遇。话题围绕：物资分配、投票拉票、结盟猜忌、上船资格。\n"
+            f"两人在{loc}私下试探今天搜集的合作意向，讨论分工、分配或对队友的顾虑。口头意向留待正式组队时确认。\n"
             f"要求：符合各自性格；有冲突、试探、算计；每句1-2句短话；口语化。\n\n"
             f'【输出格式】严格返回JSON：{{{{"dialogue":[{{{{"speaker":"{name_a}","content":"..."}}}},'
             f'{{{{"speaker":"{name_b}","content":"..."}}}},...]}}}}，共{turns * 2}条(每人{turns}轮)。'
@@ -2091,14 +2994,15 @@ class GameService:
             system = self._render_prompt("round2_prompt_template", _r2_default_full, ctx)
         else:
             system = _r2_default_full
-        system = self._SURVIVAL_GOAL_PREFIX + "\n" + system + (
+        system = "\n".join((self._npc_role_prompt(npc_a), self._npc_role_prompt(npc_b), self._SURVIVAL_GOAL_PREFIX, system)) + (
             "\n【生成额外要求】两人对话不能是客套或流水账，必须体现算计："
             "至少 1 次试探对方库存或盟友；至少 1 次隐性承诺+隐性防备；"
             "允许撒谎、拉拢、暗示排挤第三人。语气自然，别把'我在算计你'说破。"
         )
         user = f"生成{name_a}和{name_b}的{turns}轮对话。"
         try:
-            raw = self._chat_client.generate(system, user, json_mode=True, temperature=0.85)
+            raw = self._chat_client.chat(build_chat_messages(system, [], user),
+                                         json_mode=True, temperature=0.6, timeout_seconds=14)
             import json as _json
             data = _json.loads(raw)
             messages = data.get("dialogue", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
@@ -2113,8 +3017,20 @@ class GameService:
                 raise ValueError("no dialogue parsed")
             # Dialogue messages are keyed by their two canonical participant IDs;
             # a model-supplied display name never becomes a second identity source.
+            prior_lines = []
+            unique_messages = []
+            names = (name_a, name_b)
             for index, message in enumerate(parsed):
                 message["speaker"] = name_a if index % 2 == 0 else name_b
+                spoken = strip_speaker_prefix(message["content"], message["speaker"])
+                if not validate_dialogue_reply("", spoken, prior_lines, speaker_names=names)[0]:
+                    continue
+                message["content"] = spoken
+                prior_lines.append(spoken)
+                unique_messages.append(message)
+            parsed = unique_messages
+            if not parsed:
+                raise ValueError("no valid dialogue parsed")
             result = {"npc_a": npc_a, "npc_b": npc_b, "messages": parsed}
             self._record_npc_dialogue_event(npc_a, npc_b, loc, parsed)
             self._append_chat_log(
@@ -2167,13 +3083,18 @@ class GameService:
 
     def round2_start_conversations(self) -> dict[str, Any]:
         """Generate the next round-2 NPC negotiation group."""
+        if not self._round2_generation_lock.acquire(blocking=False):
+            return self.round2_conversation_status()
+        try:
+            return self._round2_generate_next_group()
+        finally:
+            self._round2_generation_lock.release()
+
+    def _round2_generate_next_group(self) -> dict[str, Any]:
         with self._lock:
             self._require_phase("NPC conversations", self.PHASE_ROUND2_ENTRY)
             self._ensure_round2_state_for_current_day()
             if self._round2_complete:
-                return self._round2_conversation_payload(include_messages=False)
-            if len(self._round2_conversation_groups) >= self.ROUND2_MAX_GROUPS:
-                self._round2_complete = True
                 return self._round2_conversation_payload(include_messages=False)
             if not self._round2_conversation_started:
                 self._round2_conversation_started = True
@@ -2185,6 +3106,7 @@ class GameService:
                 self._round2_candidate_groups = []
             available = list(self._round2_available_npcs)
             attempt = self._round2_attempts
+            instance, day = self._game_instance_id, self.world_api.day
 
         if len(available) < 2:
             with self._lock:
@@ -2192,12 +3114,25 @@ class GameService:
                 return self._round2_conversation_payload(include_messages=False)
 
         with self._lock:
-            candidate = self._round2_next_candidate_group(available)
-            if candidate is None:
+            self._validate_game_instance(instance)
+            if self._round2_complete:
+                return self._round2_conversation_payload(include_messages=False)
+            if not self._round2_actor_queue:
                 self._round2_complete = True
-                payload = self._round2_conversation_payload(include_messages=False)
                 self._autosave_snapshot_quietly()
-                return payload
+                return self._round2_conversation_payload(include_messages=False)
+            actor = self._round2_actor_queue[0]
+
+        candidate = (self._round2_choose_actor_candidate(actor, available, negotiation_round=1)
+                     if actor in available and self.world_api.is_alive(actor) else None)
+        with self._lock:
+            self._validate_game_instance(instance)
+            self._require_phase("NPC conversations", self.PHASE_ROUND2_ENTRY)
+            if self._round2_complete:
+                return self._round2_conversation_payload(include_messages=False)
+            if not candidate or candidate.get("skip"):
+                self._finish_round2_actor(actor)
+                return self._round2_conversation_payload(include_messages=False)
             participants = list(candidate.get("participants", candidate) if isinstance(candidate, dict) else candidate)
             forced = bool(candidate.get("forced", False)) if isinstance(candidate, dict) else False
             negotiation_round = int(candidate.get("negotiation_round", self._round2_negotiation_round))
@@ -2214,37 +3149,28 @@ class GameService:
                 source=source,
             )
             with self._lock:
-                # Round 2 只聊天，不组队：intent/accepted 恒为假；不累加到 _round2_teams
-                self._round2_conversation_groups.append(result)
+                if instance != self._game_instance_id or day != self.world_api.day:
+                    raise StaleGameSessionError("NPC 对话属于旧对局")
+                if result is not None:
+                    self._round2_conversation_groups.append(result)
+                    if all(result["team_intent"].values()):
+                        self._round2_promised_npcs.update(participants)
                 self._round2_attempts += 1
-                if not self._round2_actor_queue:
-                    self._round2_complete = True
-                payload = self._round2_conversation_payload(include_messages=False)
-                self._autosave_snapshot_quietly()
-                return payload
+                self._finish_round2_actor(actor)
+                return self._round2_conversation_payload(include_messages=False)
 
         with self._lock:
+            self._validate_game_instance(instance)
+            self._finish_round2_actor(actor)
+            return self._round2_conversation_payload(include_messages=False)
+
+    def _finish_round2_actor(self, actor):
+        self._round2_processed_actors.add(actor)
+        if actor in self._round2_actor_queue:
+            self._round2_actor_queue.remove(actor)
+        if not self._round2_actor_queue or len(self._round2_conversation_groups) >= self.round2_group_limit():
             self._round2_complete = True
-            payload = self._round2_conversation_payload(include_messages=False)
-            self._autosave_snapshot_quietly()
-            return payload
-
-    def _round2_next_candidate_group(self, available: list[str]) -> dict[str, Any] | None:
-        while self._round2_actor_queue:
-            actor_id = self._round2_actor_queue.pop(0)
-            if actor_id not in available or not self.world_api.is_alive(actor_id):
-                continue
-            candidate = self._round2_choose_actor_candidate(
-                actor_id,
-                available,
-                negotiation_round=1,
-            )
-            if candidate is not None:
-                return candidate
-
-        # Round 2 only runs one initiator pass: each living NPC gets one chance
-        # to pick one or two partners through LLM relationship reasoning.
-        return None
+        self._autosave_snapshot_quietly()
 
     def _round2_order_round_actors(self, available: list[str]) -> list[str]:
         # Deterministic initiator loop. Partner selection is still dynamic and
@@ -2312,7 +3238,42 @@ class GameService:
             ),
         }, ensure_ascii=False)
         try:
-            raw = self._chat_client.generate(system, user, json_mode=True, temperature=0.85)
+            if isinstance(self._chat_client._inner, LLMManager):
+                candidates = self._round2_rank_partners(actor_id, [actor for actor in available if actor != actor_id])
+                contacts = self._round2_relationship_context(available).get(actor_id, {})
+                options = [
+                    [index, names[actor], contacts.get(actor, {}),
+                     self._round2_pair_count.get(tuple(sorted((actor_id, actor))), 0),
+                     *self._team_experience(actor_id, actor)]
+                    for index, actor in enumerate(candidates, 1)
+                ]
+                system = (
+                    f"{self._npc_role_prompt(actor_id)}\n准备为今天的搜集私下找一两个人谈。"
+                    "每项依次是序号、姓名、关系、接触次数、共同合作次数、背叛你的次数。优先考虑可信且没谈过的人。"
+                    '只返回简短 JSON，例如 {"partners":[2,4]}。'
+                    + ('已有合意队友，维持原意向可用 {"partners":[]}。' if committed else "至少选一位。")
+                    + "\n"
+                    + self._memory_prompt_block([actor_id], query="组队 搜集 合作 自愿值班",
+                                                excluded_mentions=self._dead_npc_aliases())
+                )
+                user = json.dumps({"候选人": options}, ensure_ascii=False)
+                slots = " | ".join(json.dumps(str(index)) for index in range(1, len(candidates) + 1))
+                roster = '(slot ("," slot)?)?' if committed else 'slot ("," slot)?'
+                grammar = r'root ::= "{\"partners\":[" ' + roster + ' "]}"\nslot ::= ' + slots
+                raw = self._chat_client.chat(build_chat_messages(system, [], user),
+                                             json_mode=True, temperature=0.55, timeout_seconds=8, grammar=grammar)
+                data = self._parse_llm_json_object(raw)
+                partners = data.get("partners")
+                if partners == []:
+                    return {"skip": True}
+                if not isinstance(partners, list) or not 1 <= len(partners) <= 2:
+                    return None
+                data["partners"] = [candidates[int(item) - 1] if
+                    str(item).isdecimal() and 1 <= int(item) <= len(candidates) else item
+                    for item in partners]
+                return self._normalize_round2_actor_choice(data, actor_id, available, negotiation_round)
+            raw = self._chat_client.generate(self._npc_role_prompt(actor_id) + "\n" + system,
+                                             user, json_mode=True, temperature=0.85)
             data = self._parse_llm_json_object(raw)
             return self._normalize_round2_actor_choice(data, actor_id, available, negotiation_round)
         except Exception as exc:
@@ -2335,7 +3296,7 @@ class GameService:
             return None
         action = str(data.get("action", "talk")).strip().lower()
         if action in {"maintain", "keep", "skip", "none", "wait"}:
-            return None
+            return {"skip": True} if (actor_id in self._round2_promised_npcs or action in {"skip", "none", "wait"}) else None
         raw_partners = data.get("partners") or data.get("partner_ids") or []
         if not isinstance(raw_partners, list):
             return None
@@ -2353,6 +3314,8 @@ class GameService:
         if not partners:
             return None
         participants = [actor_id, *partners]
+        if self._round2_group_seen(participants):
+            return None
         if len(participants) not in (2, 3):
             return None
         return {
@@ -2384,14 +3347,24 @@ class GameService:
         partners = self._round2_rank_partners(actor_id, candidates)
         if not partners:
             return None
-        size = 3 if len(partners) >= 2 and random.random() < 0.35 else 2
+        preferred_count = 2 if len(partners) >= 2 and random.random() < 0.35 else 1
+        participants = next(
+            ([actor_id, *subset] for count in (preferred_count, 3 - preferred_count)
+             for subset in combinations(partners, count) if not self._round2_group_seen([actor_id, *subset])),
+            None,
+        )
+        if participants is None:
+            return None
         return {
-            "participants": [actor_id, *partners[: size - 1]],
+            "participants": participants,
             "forced": False,
             "source": "fallback_actor_choice",
             "initiator_id": actor_id,
             "negotiation_round": negotiation_round,
         }
+
+    def _round2_group_seen(self, participants):
+        return any(set(group["participants"]) == set(participants) for group in self._round2_conversation_groups)
 
     def _round2_record_failed_contacts(self, participants: list[str]) -> None:
         for actor_id in participants:
@@ -2536,6 +3509,8 @@ class GameService:
             score -= 0.35 * float(pair_counts.get(key, 0))
             # 已出场次数：稍微惩罚常客，让冷门 NPC 更容易上桌
             score -= 0.10 * float(appear.get(candidate, 0))
+            cooperation, betrayals = self._team_experience(npc_id, candidate)
+            score += 0.18 * min(cooperation, 3) - 0.45 * min(betrayals, 3)
             scored.append((score, candidate))
         scored.sort(reverse=True)
         return [candidate for _, candidate in scored]
@@ -2561,8 +3536,11 @@ class GameService:
         return context
 
     def _round2_recent_memory_context(self, npc_ids: list[str]) -> dict[str, list[str]]:
+        dead_aliases = self._dead_npc_aliases()
         return {
-            npc_id: self._recent_memory_summaries(npc_id, limit=6)
+            npc_id: [summary for summary in self._recent_memory_summaries(npc_id, limit=6)
+                     if not any(alias in summary for alias in dead_aliases)]
+                    + self._recent_npc_transcript(npc_id, dead_aliases)
             for npc_id in npc_ids
         }
 
@@ -2578,18 +3556,66 @@ class GameService:
                 summaries.append(summary)
         return summaries
 
-    def _memory_prompt_block(self, npc_ids: list[str]) -> str:
+    def _memory_prompt_block(self, npc_ids: list[str], *, query: str = "",
+                             excluded_mentions: set[str] = frozenset(), night_only=False) -> str:
         lines: list[str] = []
+        store = self.adapter.integrated.planner.memory
         for npc_id in npc_ids:
             profile = self._NPC_PROFILES.get(npc_id)
             name = npc_display_name(profile) if profile else npc_id
-            memories = self._recent_memory_summaries(npc_id, limit=6)
-            if memories:
+            records = store.list_for_agent(npc_id)[-5:]
+            if query:
+                records = [*store.retrieve(npc_id, query, top_k=4), *reversed(records)]
+            if records:
                 lines.append(f"{name} 的近期记忆：")
-                lines.extend(f"- {item}" for item in memories)
+                seen = set()
+                for record in records:
+                    if record.summary in seen or any(alias in record.summary for alias in excluded_mentions):
+                        continue
+                    if "team_result" in record.tags and npc_id not in record.participants:
+                        continue
+                    if night_only and self._mentions_gather_plan(record.summary):
+                        continue
+                    seen.add(record.summary)
+                    is_conversation = set(record.tags).intersection({"talk_response", "npc_dialogue", "campfire_dialogue"})
+                    note = "【当时的说法】" if is_conversation else "【记忆记录】"
+                    lines.append(f"- {note}{record.summary[:180]}")
+                    if len(seen) == 5:
+                        break
             else:
                 lines.append(f"{name} 的近期记忆：暂无。")
+            recent = self._recent_npc_transcript(npc_id, excluded_mentions, night_only=night_only)
+            if recent:
+                lines.append(f"{name} 最近亲耳听到的聊天（发言不等于事实）：")
+                lines.extend(f"- {line}" for line in recent)
         return "\n".join(lines)
+
+    def _recent_npc_transcript(self, actor, excluded_mentions, *, night_only=False):
+        recent = []
+        with self._lock:
+            for entry in reversed(self._chat_log):
+                kind = entry.get("kind")
+                if kind == "campfire" and actor in entry.get("participants", []):
+                    lines = [("玩家", entry.get("player_message")), (entry.get("npc_name"), entry.get("npc_reply"))]
+                elif night_only:
+                    continue
+                elif kind == "player_npc" and entry.get("npc_id") == actor:
+                    lines = [("玩家", entry.get("player_message")), (entry.get("npc_name"), entry.get("npc_reply"))]
+                elif kind == "npc_npc" and actor in entry.get("participants", []):
+                    lines = [(line["speaker"], line["content"]) for line in self._round2_scoped_messages(entry)]
+                elif kind == "team_chat" and actor in entry.get("participants", []):
+                    lines = [(line["speaker"], line["content"]) for line in entry.get("messages", [])]
+                else:
+                    continue
+                for speaker, content in reversed(lines):
+                    if not content or (night_only and self._mentions_gather_plan(content)):
+                        continue
+                    line = f"{speaker}：{content[:110]}"
+                    if not any(alias in line for alias in excluded_mentions):
+                        recent.append(line)
+                    if len(recent) == 4:
+                        return list(reversed(recent))
+        return list(reversed(recent))
 
     def _round2_forced_group_for_unpromised(self, npc_id: str, npc_ids: list[str]) -> list[str]:
         others = [item for item in npc_ids if item != npc_id]
@@ -2609,10 +3635,13 @@ class GameService:
             )
             if group is None:
                 raise ValueError("Unknown dialogue group")
-            # 偷听次数已改为不限（GAME_INTRO 更新后）
             if group_id not in self._round2_overheard_group_ids:
+                if len(self._round2_overheard_group_ids) >= self.ROUND2_MAX_OVERHEARS:
+                    raise ValueError("今天的偷听次数已用完")
                 self._round2_overheard_group_ids.append(group_id)
                 self._mark_round2_group_overheard(group_id)
+                self._round2_overheard_group_id = group_id
+                self._autosave_snapshot_quietly()
             self._round2_overheard_group_id = group_id
             return self._round2_conversation_payload(include_messages=True)
 
@@ -2623,6 +3652,8 @@ class GameService:
         stale_groups = any(group.get("day") != current_day for group in self._round2_conversation_groups)
         if self._round2_day != current_day or stale_groups:
             self._reset_round2_state(current_day)
+        if len(self._round2_conversation_groups) >= self.round2_group_limit():
+            self._round2_complete = True
             return
         if self._round2_conversation_started and not self._round2_complete:
             available = [
@@ -2630,7 +3661,7 @@ class GameService:
                 if self.world_api.is_alive(npc_id)
             ]
             self._round2_available_npcs = available
-            initiated = {
+            initiated = self._round2_processed_actors | {
                 group.get("initiator_id")
                 for group in self._round2_conversation_groups
                 if isinstance(group.get("initiator_id"), str)
@@ -2642,12 +3673,35 @@ class GameService:
                 else:
                     self._round2_complete = True
 
+    def round2_group_limit(self) -> int:
+        alive_npcs = sum(self.world_api.is_alive(actor) for actor in self.agent_ids)
+        return max(0, alive_npcs - 1)
+
     def _mark_round2_group_overheard(self, group_id: str) -> None:
         for entry in self._chat_log:
             if entry.get("kind") == "npc_npc" and entry.get("round2_group_id") == group_id:
                 entry["overheard"] = True
                 entry["visibility"] = "overheard"
                 break
+
+    def _round2_outside_aliases(self, participants) -> set[str]:
+        return {
+            alias for actor in ("player", *self.agent_ids) if actor not in participants
+            for alias in (actor, self._round3_agent_display_name(actor))
+        }
+
+    def _round2_scoped_messages(self, group):
+        participants = group.get("participants", [])
+        participant_names = group.get("participant_names", {})
+        names = {participant_names.get(actor) or self._round3_agent_display_name(actor)
+                 for actor in participants}
+        outsiders = self._round2_outside_aliases(participants)
+        return [
+            dict(line) for line in group.get("messages", [])
+            if isinstance(line, dict) and line.get("speaker") in names
+            and isinstance(line.get("content"), str)
+            and not any(alias in line["content"] for alias in outsiders)
+        ]
 
     def _round2_conversation_payload(self, *, include_messages: bool) -> dict[str, Any]:
         groups = []
@@ -2659,17 +3713,20 @@ class GameService:
                 "negotiation_round": int(group.get("negotiation_round", 1)),
                 "initiator_id": group.get("initiator_id"),
                 "source": group.get("source", ""),
+                "dialogue_source": group.get("dialogue_source", ""),
                 "participants": list(group["participants"]),
                 "participant_names": dict(group["participant_names"]),
-                "accepted": bool(group["accepted"]),
-                "forced": bool(group["forced"]),
-                "team_members": list(group.get("team_members", [])),
                 "overheard": is_overheard,
                 "hidden": not is_overheard,
             }
-            if include_messages and is_overheard:
-                public["messages"] = list(group["messages"])
-                public["team_intent"] = dict(group.get("team_intent", {}))
+            if is_overheard:
+                public["accepted"] = bool(group["accepted"])
+                public["forced"] = bool(group["forced"])
+                public["team_members"] = list(group.get("team_members", []))
+                public["messages"] = self._round2_scoped_messages(group)
+                speakers = {line["speaker"] for line in public["messages"]}
+                public["team_intent"] = {name: value for name, value in group.get("team_intent", {}).items()
+                                         if name in speakers}
             groups.append(public)
         return {
             "ok": True,
@@ -2677,9 +3734,11 @@ class GameService:
             "started": bool(self._round2_conversation_started),
             "complete": bool(self._round2_complete),
             "groups": groups,
+            "max_groups": self.round2_group_limit(),
             "overheard_group_id": self._round2_overheard_group_id,
             "overheard_group_ids": list(self._round2_overheard_group_ids),
             "max_overhears": self.ROUND2_MAX_OVERHEARS,
+            "remaining_overhears": max(0, self.ROUND2_MAX_OVERHEARS - len(self._round2_overheard_group_ids)),
             "negotiation_round": int(self._round2_negotiation_round),
             "max_negotiation_rounds": self.ROUND2_MAX_NEGOTIATION_ROUNDS,
             "teams": [list(team) for team in self._round2_teams],
@@ -2694,114 +3753,142 @@ class GameService:
         negotiation_round: int | None = None,
         initiator_id: str | None = None,
         source: str = "",
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         names = {
             npc_id: npc_display_name(self._NPC_PROFILES[npc_id])
             for npc_id in participants
         }
         location_id = (self.world_api.get_position(participants[0]) or {}).get("location_id", "square")
-        prompt_names = "、".join(names.values())
-        memory_block = self._memory_prompt_block(participants)
-        # 用中文明确规格 + few-shot 示例，显著提升 JSON 结构一致性
-        system = (
-            "你是《迷雾孤岛》的对话导演。为一组幸存者生成一段"
-            "第二回合的私下意向打探对话——他们只是在互相试探"
-            "「明天你想跟谁一起走？想去哪块雾区？」等，不做任何具体组队承诺。\n"
-            "严格返回 JSON 对象（不要额外说明、不要 markdown），必须包含两个键：\n"
-            "1. dialogue: 数组，每项形如 {\"speaker\": \"显示名\", \"content\": \"这句话\"}，"
-            "至少 3 条、最多 6 条，speaker 必须来自给定名单。\n"
-            "2. team_intent: 对象，键是显示名，值一律为 false（本回合任何人都不会当场承诺组队）。\n"
-            "示例（三人交换意向）：\n"
-            "{\"dialogue\":["
-            "{\"speaker\":\"甲\",\"content\":\"你明天打算跟谁走？我还没定。\"},"
-            "{\"speaker\":\"乙\",\"content\":\"我想先看看谁靠谱，雾北那块听说资源多。\"},"
-            "{\"speaker\":\"丙\",\"content\":\"我更担心背后有人捅刀，先聊聊看。\"}"
-            "],\"team_intent\":{\"甲\":false,\"乙\":false,\"丙\":false}}"
-        )
-        system = system + (
-            "\n\n【参与者近期记忆】\n"
-            + memory_block
-            + "\n生成对话前先参考这些记忆。每个 NPC 只能依据自己的记忆和当前听到的话发言；"
-            "如果记忆里有过去的承诺、冲突、被背叛、资源线索或组队倾向，要自然影响语气和选择。"
-        )
-        forced_note = "剧情所需，让他们都开口说点意向，不要拒绝对话本身。" if forced else "话题围绕互相打探、交换情报，不要做出具体组队承诺。"
-        user = (
-            f"参与者显示名：{prompt_names}。"
-            f"当前地点：{location_id}。{forced_note} "
-            "口吻用中文口语，句子简短。严格按上面示例的 JSON 结构返回。"
-        )
+        instance, day = self._game_instance_id, self.world_api.day
+        if any(not self.world_api.is_alive(actor) for actor in participants):
+            return None
+        outsiders = self._round2_outside_aliases(participants)
+        roster = "、".join(names.values())
         messages: list[dict[str, str]] = []
-        intent: dict[str, bool] = {}
-        last_err: Exception | None = None
-        # 最多尝试两次（本地已带 http 层重试），第二次降温
-        for _try in range(2):
-            try:
-                raw = self._chat_client.generate(
-                    system,
-                    user,
-                    json_mode=True,
-                    temperature=0.7 if _try == 0 else 0.4,
-                )
-                data = self._parse_llm_json_object(raw)
-                messages = self._parse_round2_messages(data, names)
-                intent = self._parse_round2_intent(data, names)
-                last_err = None
+        intent: dict[str, bool | None] = {}
+        deadline = monotonic() + 28
+        for actor in participants:
+            name = names[actor]
+            partners = "、".join(value for key, value in names.items() if key != actor)
+            system = (
+                f"你扮演幸存者{name}。\n{self._npc_role_prompt(actor)}\n"
+                f"第{day}天，正在和{partners}私下谈今天的搜集。"
+                f"在场成员只有：{roster}。只与在场的人讨论这支队伍。"
+                "只给自己或在场成员提议分工，别点名、邀请或替任何不在场的人安排任务。"
+                "搜集目标是食物和淡水。只代表自己说话，可同意、犹豫或拒绝。"
+                "组队只是口头意向，可反悔，正式队伍稍后确认。"
+                "根据性格给出一个具体顾虑、条件或分工，用自己的口吻，别重复其他发言。"
+                '返回 JSON：{"content":"你的口语发言", "team_intent":true}。'
+                "明确愿意填 true，拒绝填 false，犹豫填 null。每次只说一句。\n"
+                + self._memory_prompt_block([actor], query=" ".join(participants) + " 组队 搜集 承诺 自愿值班",
+                                            excluded_mentions=outsiders)
+            )
+            heard = "\n".join(f"{line['speaker']}：{line['content']}" for line in messages)
+            question = "根据听到的内容谈你的意向。" if heard else "先开口试探对方是否愿意一起搜集。"
+            for try_index in range(2):
+                remaining = deadline - monotonic()
+                if remaining < 1:
+                    break
+                prompt = system
+                if try_index:
+                    prompt += f"\n重写一句，只讨论{roster}能做什么。用「我」说明自己的条件或能负责的事。"
+                try:
+                    raw = self._chat_client.chat(
+                        build_chat_messages(prompt, [], f"{heard}\n{question}"),
+                        json_mode=True, temperature=0.55, timeout_seconds=remaining,
+                    )
+                    data = self._parse_llm_json_object(raw)
+                    content = data.get("content")
+                    spoken = strip_speaker_prefix(content if isinstance(content, str) else "", name)
+                    valid, reason = validate_dialogue_reply(question, spoken,
+                        [line["content"] for line in messages], speaker_names=tuple(names.values()))
+                    if not valid:
+                        raise ValueError(reason)
+                    if any(alias in spoken for alias in outsiders):
+                        raise ValueError("dialogue mentions someone outside the group")
+                except ValueError as exc:
+                    logging.getLogger("game.chat").info("round2 rejected actor=%s reason=%s", actor, exc)
+                    continue
+                except Exception as exc:
+                    logging.getLogger("game.chat").warning("round2 inference failed actor=%s error=%s", actor, type(exc).__name__)
+                    break
+                messages.append({"speaker": name, "content": spoken})
+                intent[name] = self._team_intent_value(data.get("team_intent"), spoken)
                 break
-            except Exception as exc:
-                last_err = exc
-                continue
-        if last_err is not None:
-            logging.getLogger("game.chat").warning(
-                "round2 dialogue LLM failed participants=%s err=%s (using fallback)",
-                participants,
-                last_err,
-            )
+            if name not in intent:
+                break
+
+        dialogue_source = "model"
+        if len(messages) != len(participants):
+            if isinstance(self._chat_client._inner, LLMManager):
+                return None
             messages, intent = self._fallback_round2_group_dialogue(
-                participants,
-                names,
-                forced=forced,
-                attempt_index=attempt_index,
-            )
-        if forced:
-            intent = {name: False for name in names.values()}
-        else:
-            intent = {name: False for name in names.values()}
-        # Round 2 = 只聊天/打探意向，不做任何组队承诺
+                participants, names, forced=forced, attempt_index=attempt_index)
+            dialogue_source = "offline"
         accepted = False
         team_members: list[str] = []
-        group_id = f"day{int(self.world_api.day)}_round2_dialogue_{len(self._round2_conversation_groups) + 1}"
-        # 记录 pair / 出场次数（用于后续组的多样化选择）
-        try:
-            for pid in participants:
-                self._round2_actor_appearance[pid] = self._round2_actor_appearance.get(pid, 0) + 1
-            for i in range(len(participants)):
-                for j in range(i + 1, len(participants)):
-                    key = tuple(sorted((participants[i], participants[j])))
-                    self._round2_pair_count[key] = self._round2_pair_count.get(key, 0) + 1
-        except Exception:
-            pass
-        self._record_npc_group_dialogue_event(
-            participants,
-            location_id,
-            messages,
-            intent,
-            accepted,
-            forced,
-            group_id,
-            negotiation_round,
-            initiator_id,
-            source,
-        )
-        self._append_chat_log(
-            kind="npc_npc",
-            npc_id=None,
-            npc_name=" × ".join(names.values()),
-            location_id=location_id,
-            payload={
-                "round2_group_id": group_id,
+        with self._lock:
+            self._validate_game_instance(instance)
+            if day != self.world_api.day or self._round2_complete:
+                return None
+            if any(not self.world_api.is_alive(actor) for actor in participants):
+                return None
+            if len(self._round2_scoped_messages({"participant_names": names,
+                                                "participants": participants, "messages": messages})) != len(messages):
+                return None
+            self._require_phase("NPC conversations", self.PHASE_ROUND2_ENTRY)
+            group_id = f"day{int(self.world_api.day)}_round2_dialogue_{len(self._round2_conversation_groups) + 1}"
+            # 记录 pair / 出场次数（用于后续组的多样化选择）
+            try:
+                for pid in participants:
+                    self._round2_actor_appearance[pid] = self._round2_actor_appearance.get(pid, 0) + 1
+                for i in range(len(participants)):
+                    for j in range(i + 1, len(participants)):
+                        key = tuple(sorted((participants[i], participants[j])))
+                        self._round2_pair_count[key] = self._round2_pair_count.get(key, 0) + 1
+            except Exception:
+                pass
+            self._record_npc_group_dialogue_event(
+                participants,
+                location_id,
+                messages,
+                intent,
+                accepted,
+                forced,
+                group_id,
+                negotiation_round,
+                initiator_id,
+                source,
+            )
+            self._append_chat_log(
+                kind="npc_npc",
+                npc_id=None,
+                npc_name=" × ".join(names.values()),
+                location_id=location_id,
+                payload={
+                    "round2_group_id": group_id,
+                    "negotiation_round": int(negotiation_round or self._round2_negotiation_round),
+                    "initiator_id": initiator_id,
+                    "source": source,
+                    "dialogue_source": dialogue_source,
+                    "participants": list(participants),
+                    "participant_names": dict(names),
+                    "messages": messages,
+                    "team_intent": intent,
+                    "accepted": accepted,
+                    "forced": forced,
+                    "team_members": team_members,
+                    "visibility": "private",
+                    "overheard": False,
+                },
+            )
+            return {
+                "id": group_id,
+                "day": int(self.world_api.day),
                 "negotiation_round": int(negotiation_round or self._round2_negotiation_round),
                 "initiator_id": initiator_id,
                 "source": source,
+                "dialogue_source": dialogue_source,
                 "participants": list(participants),
                 "participant_names": dict(names),
                 "messages": messages,
@@ -2809,24 +3896,7 @@ class GameService:
                 "accepted": accepted,
                 "forced": forced,
                 "team_members": team_members,
-                "visibility": "private",
-                "overheard": False,
-            },
-        )
-        return {
-            "id": group_id,
-            "day": int(self.world_api.day),
-            "negotiation_round": int(negotiation_round or self._round2_negotiation_round),
-            "initiator_id": initiator_id,
-            "source": source,
-            "participants": list(participants),
-            "participant_names": dict(names),
-            "messages": messages,
-            "team_intent": intent,
-            "accepted": accepted,
-            "forced": forced,
-            "team_members": team_members,
-        }
+            }
 
     def _parse_round2_messages(self, data: Any, names: dict[str, str]) -> list[dict[str, str]]:
         # 兼容多种字段名 / 顶层数组 / 每条为字符串
@@ -2978,7 +4048,7 @@ class GameService:
         participants: list[str],
         location_id: str,
         messages: list[dict[str, str]],
-        intent: dict[str, bool],
+        intent: dict[str, bool | None],
         accepted: bool,
         forced: bool,
         group_id: str,
@@ -3044,9 +4114,6 @@ class GameService:
                 **payload,
             }
             self._chat_log.append(entry)
-            # keep the log bounded so a long game doesn't blow up memory
-            if len(self._chat_log) > 500:
-                self._chat_log = self._chat_log[-500:]
 
     def chat_history(
         self,
@@ -3055,6 +4122,7 @@ class GameService:
         npc_id: str | None = None,
         day: int | None = None,
         limit: int = 100,
+        before_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Return chat history filtered by kind / npc / day, newest last."""
         limit = max(1, min(int(limit), 500))
@@ -3062,30 +4130,51 @@ class GameService:
             items = list(self._chat_log)
         if kind:
             items = [e for e in items if e.get("kind") == kind]
-        items = [
-            e for e in items
-            if e.get("kind") != "npc_npc"
-            or bool(e.get("overheard"))
-        ]
+        if before_id is not None:
+            items = [e for e in items if e["id"] < before_id]
+        items = [entry for entry in items
+                 if (entry.get("kind") != "npc_npc" or entry.get("overheard"))
+                 and (entry.get("kind") != "team_chat" or entry.get("visibility") != "private"
+                      or "player" in entry.get("participants", []))]
         if day is not None:
             items = [e for e in items if e.get("day") == int(day)]
         if npc_id:
             def _matches(entry: dict[str, Any]) -> bool:
-                if entry.get("kind") == "player_npc":
-                    return entry.get("npc_id") == npc_id
+                if entry.get("npc_id") == npc_id:
+                    return True
                 participants = entry.get("participants")
                 if isinstance(participants, list):
                     return npc_id in participants
                 return entry.get("npc_a") == npc_id or entry.get("npc_b") == npc_id
             items = [e for e in items if _matches(e)]
-        return items[-limit:]
+        visible = []
+        for item in items[-limit:]:
+            entry = {key: value for key, value in item.items() if key != "inner_thought"}
+            if entry.get("round2_group_id"):
+                entry["messages"] = self._round2_scoped_messages(entry)
+                speakers = {line["speaker"] for line in entry["messages"]}
+                entry["team_intent"] = {name: value for name, value in entry.get("team_intent", {}).items()
+                                        if name in speakers}
+            visible.append(entry)
+        return visible
 
-    def _fallback_chat_reply(self, npc_id: str) -> str:
-        """Return a character-appropriate response when LLM is unavailable."""
-        profile = self._NPC_PROFILES.get(npc_id)
-        if profile is None:
-            raise ValueError(f"Unknown authoritative NPC: {npc_id}")
-        return f"{npc_display_name(profile)}谨慎地看了你一眼：\"现在必须先考虑怎么活下去。你想谈什么？\""
+    def _stamina_observation(self, npc_id: str) -> str:
+        system = self.adapter.integrated.system
+        observed = []
+        for actor in self.agent_ids:
+            if not self.world_api.is_alive(actor):
+                continue
+            state = system.get_state(actor)
+            observed.append((actor, min(state.energy, state.health)))
+        if len(observed) < 2:
+            return "现在能比较的人太少，谁会掉队还说不准。"
+        weakest = min(condition for _, condition in observed)
+        candidates = [actor for actor, condition in observed if condition == weakest]
+        if len(candidates) != 1:
+            return "目前没有唯一状态最低的人，缺乏区分依据。"
+        candidate = candidates[0]
+        who = "你自己" if candidate == npc_id else npc_display_name(self._NPC_PROFILES[candidate])
+        return f"{who}目前可观察状态偏弱，是否会掉队尚不确定。"
 
     def _record_player_npc_chat_event(
         self,
@@ -3095,6 +4184,7 @@ class GameService:
         location_id: str,
         player_message: str,
         reply: str,
+        team_intent: bool | None = None,
     ) -> None:
         """Record the already-generated NPC reply without creating another utterance."""
         event = self.adapter.event_from_player_action(
@@ -3106,8 +4196,11 @@ class GameService:
                 "npc_id": npc_id,
                 "player_message": player_message,
                 "reply": reply,
-                # Role3 stores this deterministic description as the memory summary.
-                "description": reply,
+                "team_intent": team_intent,
+                "description": f"第 {self.world_api.day} 天私聊。玩家说：{player_message}。你当时答：{reply}",
+                "day": self.world_api.day,
+                "participants": [player_id, npc_id],
+                "knowledge_source": "conversation",
                 "visibility": "private",
                 "memory_recipient_ids": [npc_id],
             },
@@ -3154,18 +4247,143 @@ class GameService:
                 {"event": event.to_dict(), "targets": []},
             )
 
-    def settle_daily(self) -> dict[str, Any]:
+    def night_status(self):
         with self._lock:
-            if self._flow["phase"] != self._PHASES_BY_ROUND[4]:
+            day = self.world_api.day
+            alive_count = len(self.world_api.alive_agents)
+            exile_limit = self.world_api.exile_limit(alive_count)
+            exile = self._request_results.get(f"night:exile:{day}")
+            if exile is None and self._flow["round"] == 4 and exile_limit == 0:
+                exile = {"skipped": True, "proposals": [], "exiled": []}
+            return deepcopy({"day": day, "alive_count": alive_count,
+                             "exile_votes_required": self.world_api.exile_votes_required(alive_count),
+                             "exile_limit": exile_limit,
+                             "exile_nomination_limit": MAX_EXILE_NOMINATIONS,
+                             "exile": exile,
+                             "duty": self._request_results.get(f"night:duty:{day}")})
+
+    def _resolve_night_watch_roster(self):
+        alive = sorted(self.world_api.alive_agents)
+        if "player" not in alive or len(alive) < SHIFT_COUNT:
+            self._flow["phase"] = self.PHASE_ENDED
+        elif len(alive) == SHIFT_COUNT and self._flow["phase"] == self._PHASES_BY_ROUND[4]:
+            self._assign_night_watch(alive)
+            progress = self._game_progress["round4"]
+            progress.update(duty=alive, duty_ready=True, duty_vote_open=False)
+            self._request_results[f"night:duty:{self.world_api.day}"] = {
+                "duty": alive, "votes": {}, "ballots": [], "volunteers": [], "automatic": True,
+            }
+
+    def cast_exile_ballot(self, nominees, *, expected_day, game_instance_id):
+        with self._lock:
+            key = self._night_request_key("exile", expected_day, game_instance_id)
+            if key in self._request_results:
+                return deepcopy(self._request_results[key])
+            self._require_phase("流放投票", self._PHASES_BY_ROUND[4])
+            if self.world_api.exile_limit(len(self.world_api.alive_agents)) == 0:
+                raise PhaseError("EXILE_UNAVAILABLE", "幸存者不足四人，已跳过流放")
+            if not isinstance(nominees, list):
+                raise ValueError("请提交提名名单或明确弃权")
+            alive = sorted(self.world_api.alive_agents)
+            if self.world_api.day in self._exile_settled_days:
+                result = {"proposals": [], "exiled": [entry["agent_id"]
+                    for entry in self.world_api.world_state.death_log
+                    if entry["day"] == self.world_api.day and entry["cause"] == "exiled"]}
+                self._request_results[key] = result
+                self._autosave_snapshot_quietly()
+                return deepcopy(result)
+            exiled = self.settle_exile(nominees)
+            records = self.world_api.world_state.vote_records.get(self.world_api.day, [])
+            proposals = []
+            proposed = list(dict.fromkeys([*nominees, *(record["target"] for record in records
+                            if record["round_id"].startswith("bonfire:"))]))
+            for nominee in proposed:
+                supporters = {record["voter"] for record in records
+                              if record["round_id"] == f"bonfire:{nominee}"
+                              and record["voter"] in alive and record["voter"] != nominee}
+                proposals.append({"candidate": nominee, "eligible": len(alive) - 1, "alive_at_vote": len(alive),
+                        "votes_required": self.world_api.exile_votes_required(len(alive)),
+                        "ballots": [{"voter": voter, "support": voter in supporters,
+                                     "abstained": voter not in supporters}
+                                for voter in alive if voter != nominee],
+                    "votes": len(supporters)})
+            result = {"proposals": proposals, "exiled": exiled,
+                      "exile_limit": self.world_api.exile_limit(len(alive))}
+            self._remember_ballots("exile", [
+                {**ballot, "target": proposal["candidate"]}
+                for proposal in proposals for ballot in proposal["ballots"]]
+                or [{"voter": voter, "target": None, "abstained": True} for voter in alive], observers=alive)
+            self._request_results[key] = result
+            self._autosave_snapshot_quietly()
+            return deepcopy(result)
+
+    def prepare_night_settlement(self, *, expected_day=None, game_instance_id=None):
+        with self._lock:
+            key = self._night_request_key("prepare", expected_day, game_instance_id)
+            if key in self._request_results:
+                return self._request_results[key]
+            if self._flow["phase"] == self.PHASE_NIGHT_SETTLE:
+                return {"duty": list(self.world_api.shift_agents), "flow": self._flow_state()}
+            self._require_phase("篝火结算", self._PHASES_BY_ROUND[4])
+            night = self.night_status()
+            if night["exile"] is None or night["duty"] is None:
+                raise ValueError("请先提交流放投票或弃权，再确认值班结果")
+            duty = night["duty"]["duty"]
+            alive = set(self.world_api.alive_agents)
+            if len(set(duty)) != SHIFT_COUNT or not set(duty) <= alive:
+                raise ValueError("值班名单已变化，请重新确认")
+            self._assign_night_watch(duty)
+            response = {"duty": duty, "exiled": night["exile"]["exiled"], "flow": self._flow_state()}
+            self._request_results[key] = response
+            self._autosave_snapshot_quietly()
+            return response
+
+    def _assign_night_watch(self, duty):
+        result = self.world_api.do_assign_duty(duty[0], duty[0], "night_watch", duty_targets=duty)
+        if not result.success:
+            raise ValueError(result.reason)
+        self._flow["phase"] = self.PHASE_NIGHT_SETTLE
+        self._route_new_world_events()
+
+    def _night_request_key(self, operation, expected_day, game_instance_id):
+        self._validate_game_instance(game_instance_id)
+        day = self.world_api.day if expected_day is None else expected_day
+        if type(day) is not int or not 1 <= day < TOTAL_DAYS:
+            raise ValueError("无效的夜间结算日期")
+        key = f"night:{operation}:{day}"
+        if day != self.world_api.day and key not in self._request_results:
+            raise ValueError("该夜间操作属于其他日期")
+        return key
+
+    def settle_daily(self, *, expected_day=None, game_instance_id=None) -> dict[str, Any]:
+        with self._lock:
+            key = self._night_request_key("daily", expected_day, game_instance_id)
+            if key in self._request_results:
+                return self._request_results[key]
+            if self._flow["phase"] != self.PHASE_NIGHT_SETTLE:
                 raise WrongRoundError("只有第四回合才能执行每日结算")
             day = int(self.world_api.day)
             if day in self._daily_settled_days:
                 raise ValueError(f"Daily settlement already completed for day {day}")
+            was_alive = self.world_api.is_alive("player")
+            cost = self.world_api.world_state.daily_consumption("player")
             result = self.world_api.settle_daily_survival()
+            if was_alive and self.world_api.is_alive("player"):
+                result["player_consumption"] = cost
+            next_day = int(self.world_api.day)
+            alive = self.world_api.alive_agents
+            if next_day >= TOTAL_DAYS:
+                self.world_api.world_state.day = next_day = TOTAL_DAYS
+            if len(alive) < SHIFT_COUNT or "player" not in alive:
+                phase = self.PHASE_ENDED
+            elif next_day == TOTAL_DAYS:
+                phase = self.PHASE_RESCUE
+            else:
+                phase = self.PHASE_ROUND1_CHAT
             self._flow = {
-                "day": int(self.world_api.day),
+                "day": next_day,
                 "round": 1,
-                "phase": self.PHASE_ROUND1_CHAT,
+                "phase": phase,
             }
             self._game_progress["current_round"] = 1
             self._game_progress["round_completed"] = [False, False, False, False]
@@ -3174,42 +4392,374 @@ class GameService:
             self._reset_round3_state(int(self.world_api.day))
             self._daily_settled_days.add(day)
             self._route_new_world_events()
+            self._request_results[key] = result
+            self._autosave_snapshot_quietly()
             return result
 
-    def settle_exile(self) -> list[str]:
+    def settle_exile(self, nominees=None) -> list[str]:
         with self._lock:
             self._require_phase("流放结算", self._PHASES_BY_ROUND[4])
             day = int(self.world_api.day)
             if day in self._exile_settled_days:
-                raise ValueError(f"Exile settlement already completed for day {day}")
-            exiled = self.world_api.settle_exile_votes()
+                return []
+            alive = sorted(self.world_api.alive_agents)
+            if self.world_api.exile_limit(len(alive)) == 0:
+                return []
+            nominees = [] if nominees is None else nominees
+            if (not isinstance(nominees, list) or len(nominees) > MAX_EXILE_NOMINATIONS
+                    or any(not isinstance(actor, str) or actor == "player" or actor not in alive for actor in nominees)
+                    or len(set(nominees)) != len(nominees)):
+                raise ValueError(f"可提名最多 {MAX_EXILE_NOMINATIONS} 名不同的存活 NPC")
+            ballots = [("player", target, "玩家提名") for target in nominees]
+            mentioned = self._campfire_exile_mentions()
+            for voter in alive:
+                if voter == "player":
+                    continue
+                eligible = [candidate for candidate in alive if candidate != voter]
+                if eligible:
+                    target = self._choose_night_vote_target(voter, eligible)
+                    supported = []
+                    for candidate in eligible:
+                        if self._team_experience(voter, candidate)[1]:
+                            priority, reason = 0, "根据亲历背叛投票"
+                        elif candidate != target:
+                            continue
+                        elif candidate in mentioned:
+                            priority, reason = 2, "参考本晚篝火讨论"
+                        else:
+                            priority, reason = 3, "从候选人中随机投票"
+                        supported.append((priority, candidate != target, candidate, reason))
+                    for _, _, candidate, reason in sorted(supported)[:MAX_EXILE_NOMINATIONS]:
+                        ballots.append((voter, candidate, reason))
+            for voter, target, reason in ballots:
+                self.world_api.do_vote_exile(voter, target, round_id=f"bonfire:{target}", reason=reason)
+            exiled = self.world_api.settle_exile_votes(round_prefix="bonfire:") if ballots else []
             self._exile_settled_days.add(day)
             self._route_new_world_events()
+            self._resolve_night_watch_roster()
             return exiled
+
+    def _choose_night_vote_target(self, voter: str, eligible: list[str], *, duty: bool = False) -> str:
+        betrayals = {target: self._team_experience(voter, target)[1] for target in eligible}
+        most = max(betrayals.values())
+        candidates = [target for target in eligible if betrayals[target] == most]
+        if duty and not most and "player" in candidates and len(candidates) > 1:
+            weights = [0.8 if target == "player" else 1.0 for target in candidates]
+            return random.choices(candidates, weights=weights, k=1)[0]
+        if not most and self._flow["round"] == 4 and self.night_status()["exile"] is None:
+            mentioned = self._campfire_exile_mentions()
+            priority = self._campfire_self_exile_requests()
+            preferred = [target for target in eligible if target in priority]
+            if preferred:
+                return random.choice(preferred)
+            candidates.extend(target for target in eligible if target in mentioned)
+        return random.choice(candidates)
+
+    def _campfire_self_exile_requests(self):
+        for line in self._game_progress["round4"]["group_messages"][-8:]:
+            if line["speaker"] == "玩家" and any(
+                self._player_is_exile_subject(sentence)
+                and re.search(r"有本事|尽管|就来|试试|我愿意|我提议|我要求", sentence)
+                and not re.search(r"不要|不能|不该|别|反对|不支持", sentence)
+                for sentence in re.split(r"[。！？!?；;，,]", line["content"])
+            ):
+                return {"player"}
+        return set()
+
+    @staticmethod
+    def _gather_offenders(group, victim):
+        results = group["results"]
+        if results.get(victim, {}).get("status") not in {"victim_of_alliance", "cheated", "death_risk"}:
+            return set()
+        return {actor for actor, result in results.items() if actor != victim
+                and result.get("status") in {"betray", "alliance_betray"}}
+
+    def _campfire_exile_mentions(self):
+        targets = self._campfire_self_exile_requests()
+        some_exile = r"流放|放逐|赶出营地|逐出营地"
+        people = {actor: self._round3_agent_display_name(actor) for actor in self.world_api.alive_agents}
+        if "player" in people:
+            people["player"] = "玩家"
+        speakers = {name: actor for actor, name in people.items()}
+        for line in self._game_progress["round4"]["group_messages"][-8:]:
+            message = line["content"]
+            for sentence in re.split(r"[。！？!?；;]", message):
+                if re.search(r"(?:不要|不能|不该|别|反对|不支持).{0,6}(?:" + some_exile + ")", sentence):
+                    continue
+                if re.search(r"我(?:提议|建议|支持)|应该", sentence) and re.search(some_exile, sentence):
+                    targets.update(self._dialogue_subjects(sentence, people))
+                if re.search(r"背叛|独吞|抢走|骗走", sentence):
+                    speaker = speakers.get(line["speaker"])
+                    for actor, name in people.items():
+                        was_teammate = speaker and any({speaker, actor}.issubset(group["team"])
+                            for groups in self.world_api.world_state.gather_log.values() for group in groups)
+                        if was_teammate and re.search(
+                            re.escape(name) + r"(?:他|她|白天|今天|昨天|之前|刚才|曾经|先|又|偷偷|当时|在搜集时|在雾里)*"
+                            r"(?:背叛|独吞|抢走|骗走)", sentence,
+                        ):
+                            targets.add(actor)
+        return targets
+
+    def _rank_ballot_targets(self, actor: str, alive: list[str]) -> list[str]:
+        return sorted((candidate for candidate in alive if candidate != actor),
+                      key=lambda candidate: (-self._ballot_score(actor, candidate),
+                                             self._ballot_tiebreak("escape", actor, candidate)))
+
+    def _ballot_tiebreak(self, kind: str, voter: str, target: str) -> bytes:
+        return sha256(f"{kind}:{self.world_api.day}:{voter}:{target}".encode()).digest()
+
+    def _ballot_score(self, actor: str, candidate: str) -> float:
+        relationships = self.adapter.integrated.system.get_state(actor).relationships
+        relation = relationships.get(candidate)
+        score = relation.trust + relation.affinity - relation.suspicion if relation else 0.9
+        cooperation, betrayals = self._team_experience(actor, candidate)
+        score += 0.2 * min(cooperation, 3) - 0.45 * min(betrayals, 3)
+        memory = self.adapter.integrated.planner.memory
+        relevant = memory.retrieve(actor, f"{candidate} team_result promise trade_result breach duty_volunteer 自愿值班", top_k=8)
+        for record in relevant:
+            if candidate not in record.participants:
+                continue
+            if "trade_result" in record.tags:
+                score += 0.05
+            if "duty_volunteer" in record.tags:
+                score += 0.1
+        return score
+
+    def _remember_ballots(self, kind, ballots, *, observers=None):
+        day = self.world_api.day
+        label = {"exile": "流放", "duty": "值班", "escape": "登船"}[kind]
+        memory = self.adapter.integrated.planner.memory
+        observers = self.world_api.alive_agents if observers is None else observers
+        for actor in sorted(set(self.agent_ids) & set(observers)):
+            for ballot in ballots:
+                voter, target = ballot["voter"], ballot["target"]
+                volunteered = kind == "duty" and voter == target
+                if volunteered:
+                    memory.add(actor, f"第 {day} 天{self._round3_agent_display_name(voter)}在夜间投票中投给自己，自愿值班。",
+                               tags=("vote_result", "duty", "duty_volunteer"), participants=[voter], importance=5,
+                               metadata={"day": day, "ballot_type": kind, "volunteered": True, **ballot})
+                    continue
+                action = "弃权" if ballot.get("abstained") else "投票支持"
+                subject = f"对{self._round3_agent_display_name(target)}" if target else ""
+                memory.add(actor, f"第 {day} 天{label}投票，{self._round3_agent_display_name(voter)}{subject}{action}。",
+                           tags=("vote_result", kind), participants=[item for item in (voter, target) if item], importance=4,
+                           metadata={"day": day, "ballot_type": kind, **ballot})
 
     # ---- 第 5 天上船投票 ----
     def vote_escape(self, voter_id: str, target_id: str, reason: str = "") -> dict[str, Any]:
         with self._lock:
-            self._require_phase("上船投票", self._PHASES_BY_ROUND[4])
+            self._require_phase("上船投票", self.PHASE_RESCUE)
+            if voter_id != "player":
+                raise ValueError("玩家只能提交自己的登船票")
+            if any(v["voter"] == voter_id and v["target"] == target_id
+                   for v in self.world_api.world_state.escape_votes):
+                return {"success": True}
             r = self.world_api.vote_escape(voter_id, target_id, reason=reason)
+            if not r.success:
+                raise ValueError(r.reason)
             self._route_new_world_events()
+            self._autosave_snapshot_quietly()
             return r.to_dict()
+
+    def _npc_trade_limits(self, npc: str, incoming: str, outgoing: str, offered: int) -> tuple[int, int]:
+        """Return the maximum purchase and payout for the NPC's current needs."""
+        stock = self.world_api.get_private_inventory(npc)
+        base = {"food": BASE_FOOD_PER_DAY, "water": BASE_WATER_PER_DAY}
+        today = self.world_api.world_state.daily_consumption(npc)
+        buy_limit = max(0, today[incoming] + base[incoming] - stock[incoming])
+        purchase = min(offered, buy_limit)
+        available = max(0, stock[outgoing] - today[outgoing])
+        # Only units needed to survive today can earn a premium. Paying one
+        # keeps enough outgoing stock for today and one more ordinary day.
+        urgent_units = min(purchase, max(0, today[incoming] - stock[incoming]))
+        extra = min(urgent_units, max(0, available - base[outgoing] - purchase))
+        return purchase, min(available, purchase + extra)
+
+    def _run_npc_supply_trades(self):
+        """Give NPCs with a shortage a chance to exchange their spare resource."""
+        if self._flow["phase"] != self.PHASE_ROUND1_CHAT or self.world_api.is_night():
+            return
+        world = self.world_api.world_state
+        actors = [actor for actor in self.agent_ids if world.is_alive(actor)]
+        resources = ("food", "water")
+        changed = False
+        for buyer in actors:
+            stock = world.get_private_inventory(buyer)
+            consumption = world.daily_consumption(buyer)
+            for wanted, offered in (resources, resources[::-1]):
+                spare = stock[offered] - consumption[offered]
+                urgent = stock[wanted] < consumption[wanted]
+                needs_reserve = stock[wanted] <= consumption[wanted] and spare >= 2
+                if spare < 1 or not (urgent or needs_reserve):
+                    continue
+                for seller in actors:
+                    if seller == buyer:
+                        continue
+                    purchase, payout = self._npc_trade_limits(seller, offered, wanted, 1)
+                    if not purchase or not payout:
+                        continue
+                    give, receive = {offered: 1}, {wanted: 1}
+                    trade_id = uuid4().hex
+                    self.world_api.do_propose_trade(buyer, seller, give, receive)
+                    result = self.world_api.do_accept_trade(buyer, seller, trade_id, give, receive)
+                    if not result.success:
+                        continue
+                    food_or_water = {"food": "食物", "water": "淡水"}
+                    for actor, partner, given, received in (
+                        (buyer, seller, offered, wanted), (seller, buyer, wanted, offered),
+                    ):
+                        partner_name = self._round3_agent_display_name(partner)
+                        self.adapter.integrated.planner.memory.add(
+                            actor, f"第 {world.day} 天和{partner_name}成交，我给出 1 份{food_or_water[given]}，"
+                                   f"收到 1 份{food_or_water[received]}。",
+                            tags=("trade_result",), participants=(buyer, seller), importance=6,
+                            metadata={"trade_id": trade_id, "day": world.day},
+                        )
+                    changed = True
+                    break
+                break
+        if changed:
+            self._route_new_world_events()
+
+    def trade(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._require_round1_chat_phase()
+            self._validate_game_instance(payload.get("game_instance_id"))
+            quote_id = payload.get("quote_id")
+            if quote_id is not None:
+                if not isinstance(quote_id, str):
+                    raise ValueError("无效报价编号")
+                quote = self._request_results.get("quote:" + quote_id)
+                if not quote or quote["day"] != self.world_api.day:
+                    raise ValueError("报价不存在或已过期")
+                if quote["status"] != "pending":
+                    return quote
+                if payload.get("accept") is not True:
+                    quote["status"] = "rejected"
+                else:
+                    self._validate_player_chat_target("player", quote["npc_id"])
+                    (incoming, offered), = quote["give"].items()
+                    (outgoing, requested), = quote["receive"].items()
+                    purchase, limit = self._npc_trade_limits(quote["npc_id"], incoming, outgoing, offered)
+                    if purchase != offered or requested > limit:
+                        quote.update(status="expired", reason="对方的需求或余量已变化，请重新报价。")
+                        self._autosave_snapshot_quietly()
+                        return quote
+                    result = self.world_api.do_accept_trade(
+                        "player", quote["npc_id"], quote_id, quote["give"], quote["receive"])
+                    if not result.success:
+                        raise ValueError("库存已变化，交易未完成")
+                    quote["status"] = "completed"
+                    received = "、".join(f"{count} {'食物' if name == 'food' else '淡水'}"
+                                       for name, count in quote["give"].items())
+                    given = "、".join(f"{count} {'食物' if name == 'food' else '淡水'}"
+                                    for name, count in quote["receive"].items())
+                    self.adapter.integrated.planner.memory.add(
+                        quote["npc_id"], f"第 {self.world_api.day} 天和玩家成交，我给出 {given}，收到 {received}。",
+                        tags=("trade_result",), participants=("player", quote["npc_id"]), importance=6,
+                        metadata={"quote_id": quote_id, "day": self.world_api.day},
+                    )
+                    self._route_new_world_events()
+                self._autosave_snapshot_quietly()
+                return quote
+            npc = _required_string(payload, "npc_id")
+            self._validate_player_chat_target("player", npc)
+            resource = _required_string(payload, "give")
+            if resource not in {"food", "water"}:
+                raise ValueError("请选择食物或淡水")
+            desired = "water" if resource == "food" else "food"
+            amount = payload.get("amount", 1)
+            requested = payload.get("request_amount", amount)
+            if any(type(value) is not int or not 1 <= value <= 9 for value in (amount, requested)):
+                raise ValueError("报价数量须为 1 至 9")
+            previous_id = payload.get("counter_to")
+            previous = None
+            if previous_id is not None:
+                if not isinstance(previous_id, str):
+                    raise ValueError("无效报价编号")
+                previous = self._request_results.get("quote:" + previous_id)
+                if (not previous or previous["npc_id"] != npc or previous["day"] != self.world_api.day
+                        or previous["status"] != "pending"):
+                    raise ValueError("原报价已失效")
+            mine = self.world_api.get_private_inventory("player")
+            if mine.get(resource, 0) < amount:
+                raise ValueError("你的库存不足")
+            give_count, payout_limit = self._npc_trade_limits(npc, resource, desired, amount)
+            # A smaller counteroffer must preserve or improve the rate for the NPC.
+            receive_count = min(payout_limit, requested * give_count // amount)
+            if previous:
+                previous["status"] = "superseded"
+            if not receive_count:
+                if previous:
+                    self._autosave_snapshot_quietly()
+                if not give_count:
+                    reason = "对方暂时不需要这种物资。"
+                elif not payout_limit:
+                    reason = "对方没有可拿来交换的余量。"
+                else:
+                    reason = "对方只需要更少的物资，这个比例无法拆成整数份。请调整报价。"
+                return {"status": "rejected", "reason": reason}
+            quote_id = uuid4().hex
+            quote = {"quote_id": quote_id, "day": self.world_api.day, "npc_id": npc,
+                     "give": {resource: give_count}, "receive": {desired: receive_count}, "status": "pending",
+                     "countered": give_count != amount or receive_count != requested}
+            self.world_api.do_propose_trade("player", npc, quote["give"], quote["receive"])
+            self._request_results["quote:" + quote_id] = quote
+            self._route_new_world_events()
+            self._autosave_snapshot_quietly()
+            return quote
+
+    def submit_escape_ballot(self, targets, game_instance_id) -> dict[str, Any]:
+        with self._lock:
+            self._validate_game_instance(game_instance_id)
+            if self._escape_settled:
+                return self.public_state()["rescue"]
+            self._require_phase("登船投票", self.PHASE_RESCUE)
+            if (not isinstance(targets, list)
+                    or any(not isinstance(target, str) for target in targets)
+                    or len(set(targets)) != len(targets)):
+                raise ValueError("登船选票必须是不同的候选人")
+            alive = self.world_api.alive_agents
+            existing = {vote["target"] for vote in self.world_api.world_state.escape_votes
+                        if vote["voter"] == "player"}
+            if "player" not in alive or not set(targets).issubset(alive):
+                raise ValueError("只能投票给存活的候选人")
+            if len(existing.union(targets)) > ESCAPE_SLOTS:
+                raise ValueError(f"登船投票最多可选 {ESCAPE_SLOTS} 人")
+            for target in targets:
+                if target not in existing:
+                    result = self.world_api.vote_escape("player", target, reason="玩家选择")
+                    if not result.success:
+                        raise ValueError(result.reason)
+            self.settle_escape()
+            return self.public_state()["rescue"]
 
     def settle_escape(self) -> dict[str, Any]:
         with self._lock:
-            self._require_phase("上船结算", self._PHASES_BY_ROUND[4])
+            if self._escape_settled:
+                return self.public_state()["rescue"]
+            self._require_phase("上船结算", self.PHASE_RESCUE)
             if getattr(self, "_escape_settled", False):
                 raise ValueError("Escape settlement already completed")
+            alive = sorted(self.world_api.alive_agents)
+            for actor in alive:
+                if actor == "player":
+                    continue
+                for target in self._rank_ballot_targets(actor, alive)[:ESCAPE_SLOTS]:
+                    self.world_api.vote_escape(actor, target, reason="根据相处经历与信任投票")
             result = self.world_api.settle_escape()
+            self._remember_ballots("escape", self.world_api.world_state.escape_votes)
             self._escape_settled = True
+            self._flow["phase"] = self.PHASE_ENDED
             self._route_new_world_events()
+            self._autosave_snapshot_quietly()
             return result
 
     def settle_gather(self, interaction_id: str, team_size: int = 2) -> list[dict[str, Any]]:
-        """Guard direct gather settlement until the round-3 rules own it."""
+        """Prevent the legacy HTTP path from bypassing the confirmed team roster."""
         with self._lock:
             self._require_phase("搜集结算", self._PHASES_BY_ROUND[3])
-            return [result.to_dict() for result in self.adapter.settle_gather(interaction_id, team_size)]
+            raise ValueError("请使用正式队伍的搜集面板结算")
 
     def _route_new_world_events(self) -> None:
         """Forward newly-created Role1 events to Role2 and Role3 once."""
@@ -3267,6 +4817,7 @@ class GameService:
             if self.snapshot_path.exists():
                 self.snapshot_path.replace(backup)
             temporary.replace(self.snapshot_path)
+            self._unlock_current_ending()
             return str(self.snapshot_path)
 
     def _autosave_snapshot_quietly(self) -> None:
@@ -3275,24 +4826,44 @@ class GameService:
         except Exception:
             logging.getLogger("game.snapshot").exception("autosave snapshot failed")
 
+    def _snapshot_candidates(self) -> tuple[Path, Path]:
+        return self.snapshot_path, self.snapshot_path.with_name(self.snapshot_path.name + ".bak")
+
     def load_snapshot(self) -> str:
         with self._lock:
-            candidates = [self.snapshot_path, self.snapshot_path.with_name(self.snapshot_path.name + ".bak")]
             errors: list[str] = []
-            for candidate in candidates:
+            for candidate in self._snapshot_candidates():
                 if not candidate.exists():
                     continue
                 try:
                     snapshot = json.loads(candidate.read_text(encoding="utf-8"))
                     self.import_snapshot(snapshot)
+                    self._restore_chat_access()
                     self._game_instance_id = uuid4().hex
                     self._session_active = True
+                    self._unlock_current_ending()
                     return str(candidate)
                 except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
                     errors.append(f"{candidate}: {exc}")
             if not errors:
                 raise ValueError(f"Snapshot does not exist: {self.snapshot_path}")
             raise ValueError("Unable to restore local snapshot: " + " | ".join(errors))
+
+    def _restore_chat_access(self) -> None:
+        if self._flow["phase"] != self.PHASE_ROUND1_CHAT or not self.world_api.is_alive("player"):
+            return
+        meeting_point = None
+        for actor in self.agent_ids:
+            if not self.world_api.is_alive(actor):
+                continue
+            try:
+                self.world_api.validate_talk("player", actor)
+                return
+            except TalkValidationError:
+                meeting_point = meeting_point or self.world_api.get_position(actor)
+        if meeting_point:
+            self.world_api.set_position("player", meeting_point["x"], meeting_point["y"],
+                                        meeting_point["location_id"])
 
     def export_snapshot(self) -> dict[str, Any]:
         """Export Role1, Role2, Role3 and Role4 state as one local save file."""
@@ -3307,6 +4878,7 @@ class GameService:
             "daily_settled_days": sorted(self._daily_settled_days),
             "exile_settled_days": sorted(self._exile_settled_days),
             "escape_settled": bool(self._escape_settled),
+            "round1_skipped_day": self._round1_skipped_day,
             "chat_log": list(self._chat_log),
             "chat_seq": int(self._chat_seq),
             "round2_conversations": {
@@ -3324,6 +4896,7 @@ class GameService:
                     for npc_id, contacts in sorted(self._round2_failed_contacts.items())
                 },
                 "actor_queue": list(self._round2_actor_queue),
+                "processed_actors": sorted(self._round2_processed_actors),
                 "negotiation_round": int(self._round2_negotiation_round),
                 "forced_queue": list(self._round2_forced_queue),
                 "attempts": int(self._round2_attempts),
@@ -3333,6 +4906,19 @@ class GameService:
                 "day": self._round3_day,
                 "completed": bool(getattr(self, "_round3_gather_completed", False)),
                 "summary": json.loads(json.dumps(getattr(self, "_round3_gather_summary", None))),
+                "teams": json.loads(json.dumps(self._round3_teams)),
+                "pending_invites": [
+                    {**invite, "invitees": list(invite["invitees"]),
+                     "accepted": sorted(invite["accepted"]), "declined": sorted(invite["declined"])}
+                    for invite in self._round3_pending_invites.values()
+                    if invite["status"] == "pending" or "player" in [invite["inviter"], *invite["invitees"]]
+                ],
+                "messages": list(self._round3_group_chat_messages),
+                "msg_seq": self._round3_msg_seq,
+                "chat_msg_count": self._round3_chat_msg_count,
+                "bootstrap_done": self._round3_bootstrap_done,
+                "force_finalized": self._round3_force_finalized,
+                "skipped": sorted(self._round3_skipped),
             },
             "game_progress": self.get_game_progress(),
             "flow": self._flow_state(),
@@ -3370,7 +4956,6 @@ class GameService:
             if game_progress is None else self._normalize_game_progress(
                 game_progress,
                 trusted_talked_npc_ids=trusted_talked,
-                enforce_round1=True,
             )
         )
         raw_flow = snapshot.get("flow")
@@ -3383,8 +4968,59 @@ class GameService:
             raise ValueError("flow.round does not match game_progress.current_round")
         if normalized_flow["day"] != world_day:
             raise ValueError("flow.day does not match world day")
-        if normalized_flow["round"] >= 2 and not normalized_progress["round_completed"][0]:
-            raise RoundNotCompletedError("完成至少一次 NPC 对话后才能进入下一回合")
+
+        round3_gather = snapshot.get("round3_gather", {})
+        pending_invites = {}
+        restored_teams = []
+        if isinstance(round3_gather, dict) and round3_gather.get("day", world_day) == world_day:
+            known = {"player", *self.agent_ids}
+            alive = set(snapshot["world"]["alive_agents"])
+            settled = round3_gather.get("completed") or bool(snapshot["world"]["gather_log"].get(
+                str(world_day), snapshot["world"]["gather_log"].get(world_day)))
+            raw_teams = round3_gather.get("teams", [])
+            if not isinstance(raw_teams, list):
+                raise ValueError("存档队伍列表无效")
+            for team in raw_teams:
+                try:
+                    if not isinstance(team, dict):
+                        raise ValueError("存档队伍格式无效")
+                    members = self._team_membership([*restored_teams, team])
+                    if not set(members) <= (known if settled else alive):
+                        raise ValueError("存档队伍含无效成员")
+                except ValueError:
+                    if settled:
+                        raise ValueError("已搜集的存档含冲突队伍，保留原有库存及存档")
+                    continue
+                restored_teams.append(deepcopy(team))
+            occupied = self._team_membership(restored_teams)
+            raw_invites = round3_gather.get("pending_invites", [])
+            if not isinstance(raw_invites, list):
+                raise ValueError("pending_invites must be a list")
+            known = {"player", *self.agent_ids}
+            for invite in raw_invites:
+                if not isinstance(invite, dict):
+                    raise ValueError("invalid saved team invitation")
+                invite_id, inviter = invite.get("invite_id"), invite.get("inviter")
+                invitees, accepted, declined = (invite.get(key) for key in ("invitees", "accepted", "declined"))
+                if (not isinstance(invite_id, str) or not invite_id or invite_id in pending_invites
+                        or not isinstance(inviter, str) or inviter not in known
+                        or any(not isinstance(items, list) or any(not isinstance(actor, str) for actor in items)
+                               for items in (invitees, accepted, declined))
+                        or not 1 <= len(invitees) <= 2 or len(set(invitees)) != len(invitees)
+                        or inviter in invitees or not set(invitees) <= known
+                         or not (set(accepted) | set(declined)) <= set(invitees)
+                         or set(accepted) & set(declined)
+                         or invite.get("size") != len(invitees) + 1
+                         or invite.get("status") not in {"pending", "formed", "cancelled"}):
+                    raise ValueError("invalid saved team invitation")
+                restored = {**invite, "invitees": list(invitees),
+                            "accepted": set(accepted), "declined": set(declined)}
+                members = {inviter, *invitees}
+                if restored["status"] == "pending" and (
+                        settled or members.intersection(occupied) or not members <= alive
+                        or set(accepted) == set(invitees) or declined):
+                    restored.update(status="cancelled", reason="存档中的邀请已经失效")
+                pending_invites[invite_id] = restored
 
         # Snapshot state may contain old persona copies. Runtime state is kept,
         # but static identity is rebound to the current authoritative profiles.
@@ -3409,6 +5045,7 @@ class GameService:
         self._daily_settled_days = set(daily_days)
         self._exile_settled_days = set(exile_days)
         self._escape_settled = bool(snapshot.get("escape_settled", False))
+        self._round1_skipped_day = snapshot.get("round1_skipped_day")
         self._chat_log = list(chat_log)
         self._chat_seq = int(snapshot.get("chat_seq", len(self._chat_log)))
         round2 = snapshot.get("round2_conversations", {})
@@ -3422,6 +5059,16 @@ class GameService:
         if not isinstance(groups, list) or not isinstance(teams, list):
             raise ValueError("round2 conversation groups and teams must be lists")
         self._round2_conversation_groups = list(groups)
+        self._round2_processed_actors = {actor for actor in round2.get("processed_actors", []) if actor in self.agent_ids}
+        self._round2_actor_appearance = {}
+        self._round2_pair_count = {}
+        for group in groups:
+            participants = group.get("participants", [])
+            for index, actor in enumerate(participants):
+                self._round2_actor_appearance[actor] = self._round2_actor_appearance.get(actor, 0) + 1
+                for other in participants[index + 1:]:
+                    pair = tuple(sorted((actor, other)))
+                    self._round2_pair_count[pair] = self._round2_pair_count.get(pair, 0) + 1
         self._round2_teams = [list(team) for team in teams if isinstance(team, list)]
         overheard = round2.get("overheard_group_id")
         self._round2_overheard_group_id = overheard if isinstance(overheard, str) else None
@@ -3482,13 +5129,24 @@ class GameService:
         self._round2_forced_queue = list(forced_queue) if isinstance(forced_queue, list) else []
         self._round2_attempts = int(round2.get("attempts", 0))
         self._round2_complete = bool(round2.get("complete", False))
-        if normalized_flow["round"] == 3:
-            self._round3_day = normalized_flow["day"]
-        round3_gather = snapshot.get("round3_gather", {})
+        self._reset_round3_state(normalized_flow["day"])
         if isinstance(round3_gather, dict):
             gather_day = round3_gather.get("day", normalized_flow["day"])
             if gather_day == normalized_flow["day"]:
-                self._round3_gather_completed = bool(round3_gather.get("completed", False))
+                self._round3_teams = restored_teams
+                self._round3_pending_invites = pending_invites
+                self._round3_group_chat_messages = list(round3_gather.get("messages", []))
+                archived = {(entry.get("day"), entry.get("round3_message_id"))
+                            for entry in self._chat_log if entry.get("kind") == "team_chat"}
+                for message in self._round3_group_chat_messages:
+                    if (message["day"], message["id"]) not in archived:
+                        self._archive_round3_message(message)
+                self._round3_msg_seq = int(round3_gather.get("msg_seq", 0))
+                self._round3_chat_msg_count = int(round3_gather.get("chat_msg_count", 0))
+                self._round3_bootstrap_done = bool(round3_gather.get("bootstrap_done", False))
+                self._round3_force_finalized = bool(round3_gather.get("force_finalized", False))
+                self._round3_skipped = set(round3_gather.get("skipped", [])) if len(alive) <= 1 else set()
+                self._round3_gather_completed = bool(settled)
                 summary = round3_gather.get("summary")
                 self._round3_gather_summary = summary if isinstance(summary, dict) else None
             else:
@@ -3499,6 +5157,23 @@ class GameService:
             self._round3_gather_summary = None
         self._game_progress = normalized_progress
         self._flow = normalized_flow
+        short_after_settlement = (
+            world_day - 1 in self._daily_settled_days
+            and len(self.world_api.alive_agents) < SHIFT_COUNT
+        )
+        if world_day >= TOTAL_DAYS:
+            self.world_api.world_state.day = TOTAL_DAYS
+            self.world_api.set_time_of_day("day")
+            self._flow = {"day": TOTAL_DAYS, "round": 1,
+                          "phase": self.PHASE_ENDED if (self._escape_settled or normalized_flow["phase"] == self.PHASE_ENDED
+                                                        or short_after_settlement
+                                                        or not self.world_api.is_alive("player")) else self.PHASE_RESCUE}
+            self._game_progress["current_round"] = 1
+        elif normalized_flow["round"] == 4:
+            self.world_api.set_time_of_day("night")
+            self._resolve_night_watch_roster()
+        elif normalized_flow["phase"] == self.PHASE_ROUND1_CHAT and short_after_settlement:
+            self._flow["phase"] = self.PHASE_ENDED
 
     def _authoritative_persona_payload(self, npc_id: str) -> dict[str, Any]:
         profile = self._NPC_PROFILES[npc_id]
@@ -3530,6 +5205,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "agents": self.service.agent_ids})
             elif path == "/game/status":
                 self._send_json(self.service.game_status())
+            elif path == "/game/endings":
+                self._send_json({"unlocked": self.service.ending_collection()})
+            elif path == "/night/status":
+                self._send_json(self.service.night_status())
             elif path == "/game/progress":
                 self._send_json({
                     "ok": True,
@@ -3547,6 +5226,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     npc_id=_query_str(query, "npc_id") or None,
                     day=_query_optional_int(query, "day"),
                     limit=_query_int(query, "limit", 100),
+                    before_id=_query_optional_int(query, "before_id"),
                 )})
             elif path == "/round2/conversations":
                 self._send_json(self.service.round2_conversation_status())
@@ -3571,6 +5251,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
             if self.path == "/actions":
                 self._send_json(self.service.submit_player_action(payload))
+            elif self.path == "/trade":
+                self._send_json(self.service.trade(payload))
             elif self.path == "/npc/turn":
                 self._send_json({
                     "results": self.service.run_npc_turn(
@@ -3587,6 +5269,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 _r = self.service.start_gather(
                     _required_string(payload, "target_id"),
                     _required_string(payload, "choice"),
+                    payload.get("betray_target"),
+                    _required_string(payload, "game_instance_id"),
+                    day=_required_game_day(payload),
+                    request_id=_required_string(payload, "request_id"),
                 )
                 # 兼容前端：results 是老字段（步骤列表），另附 summary
                 self._send_json({"results": _r["steps"], "summary": _r["summary"]})
@@ -3596,9 +5282,21 @@ class RequestHandler(BaseHTTPRequestHandler):
                     _required_string(payload, "destination"),
                 )})
             elif self.path == "/settle/daily":
-                self._send_json({"result": self.service.settle_daily()})
+                self._send_json({"result": self.service.settle_daily(
+                    expected_day=payload.get("day"), game_instance_id=payload.get("game_instance_id"))})
+            elif self.path == "/night/prepare":
+                self._send_json(self.service.prepare_night_settlement(
+                    expected_day=_required_game_day(payload),
+                    game_instance_id=_required_string(payload, "game_instance_id")))
+            elif self.path == "/night/exile-ballot":
+                self._send_json(self.service.cast_exile_ballot(payload.get("nominees"),
+                    expected_day=_required_game_day(payload),
+                    game_instance_id=_required_string(payload, "game_instance_id")))
+            elif self.path == "/round3/tick":
+                self._send_json(self.service.tick_gather_negotiation(
+                    _required_string(payload, "game_instance_id"), _required_game_day(payload)))
             elif self.path == "/settle/exile":
-                self._send_json({"exiled": self.service.settle_exile()})
+                self._send_error(HTTPStatus.CONFLICT, "请先在夜间投票面板提交流放投票或弃权")
             elif self.path == "/vote/escape":
                 self._send_json(self.service.vote_escape(
                     _required_string(payload, "voter_id"),
@@ -3606,16 +5304,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                     reason=payload.get("reason", ""),
                 ))
             elif self.path == "/settle/escape":
-                self._send_json(self.service.settle_escape())
+                if "targets" in payload:
+                    self._send_json(self.service.submit_escape_ballot(
+                        payload["targets"], _required_string(payload, "game_instance_id")))
+                else:
+                    self._send_json(self.service.settle_escape())
             elif self.path == "/snapshot/save":
                 self._send_json({"path": self.service.save_snapshot()})
             elif self.path == "/snapshot/load":
                 self._send_json({"path": self.service.load_snapshot()})
             elif self.path == "/game/reset":
-                skip_tutorial = payload.get("skip_tutorial", False)
-                if not isinstance(skip_tutorial, bool):
-                    raise ValueError("skip_tutorial must be a boolean")
-                self._send_json({"ok": True, "state": self.service.reset_game(skip_tutorial)})
+                self._send_json({"ok": True, "state": self.service.reset_game()})
             elif self.path == "/game/progress":
                 self._send_json({
                     "ok": True,
@@ -3628,20 +5327,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                 gid = payload.get("game_instance_id")
                 self._send_json(self.service.force_skip_round(gid if isinstance(gid, str) else None))
             elif self.path == "/round3/force_start_gather":
-                gid = payload.get("game_instance_id")
-                self._send_json(self.service.force_start_gather(gid if isinstance(gid, str) else None))
+                self._send_json(self.service.force_start_gather(
+                    _required_string(payload, "game_instance_id"), day=_required_game_day(payload),
+                    allow_player_reassign=payload.get("allow_player_reassign") is True,
+                    expected_roster=payload.get("expected_roster")))
+            elif self.path == "/round3/preview_roster":
+                self._send_json(self.service.preview_gather_roster(
+                    _required_string(payload, "game_instance_id"), _required_game_day(payload)))
             elif self.path == "/chat/talk":
                 self._send_json(self.service.chat_talk(
                     _required_string(payload, "npc_id"),
                     _required_string(payload, "message"),
                     _required_string(payload, "game_instance_id"),
+                    preset_id=payload.get("preset_id"),
+                    message_id=payload.get("message_id"),
                 ))
             elif self.path == "/chat/npc-dialogue":
-                self._send_json(self.service.npc_dialogue(
-                    _required_string(payload, "npc_a"),
-                    _required_string(payload, "npc_b"),
-                    int(payload.get("turns", 4)),
-                ))
+                self._send_error(HTTPStatus.FORBIDDEN, "请从第二回合的对话组选择偷听", "OVERHEAR_REQUIRED")
             elif self.path == "/chat/npc-pairs":
                 self._send_json({"pairs": self.service._NPC_PAIRS, "names": {
                     npc_id: npc_display_name(profile)
@@ -3662,26 +5364,45 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.service.round3_send_message(
                     _required_string(payload, "content"),
                     team_id=team_id or None,
+                    game_instance_id=_required_string(payload, "game_instance_id"),
+                    day=_required_game_day(payload),
                 ))
             elif self.path == "/round3/invite":
                 invitees = payload.get("invitees")
                 size = payload.get("size")
                 if size is not None:
                     size = int(size)
-                self._send_json(self.service.round3_invite(invitees, size=size))
+                self._send_json(self.service.round3_invite(invitees, size=size,
+                    game_instance_id=_required_string(payload, "game_instance_id"),
+                    day=_required_game_day(payload), request_id=_required_string(payload, "request_id")))
             elif self.path == "/round3/invite/respond":
+                if type(payload.get("accept")) is not bool:
+                    raise ValueError("邀请答复必须是同意或拒绝")
                 self._send_json(self.service.round3_invite_respond(
                     _required_string(payload, "invite_id"),
-                    _required_string(payload, "agent_id"),
-                    bool(payload.get("accept", False)),
+                    "player", payload["accept"],
+                    game_instance_id=_required_string(payload, "game_instance_id"),
+                    day=_required_game_day(payload),
                 ))
+            elif self.path == "/round3/invite/cancel":
+                self._send_json(self.service.round3_cancel_invite(_required_string(payload, "invite_id"),
+                    _required_string(payload, "game_instance_id"), _required_game_day(payload)))
             elif self.path == "/dev/config":
                 self._send_json(self.service.save_dev_config(payload if isinstance(payload, dict) else {}))
             elif self.path == "/dev/llm_log/clear":
                 self._send_json(self.service.clear_llm_log())
             elif self.path == "/round4/npc_speak":
-                _recent = payload.get("recent") if isinstance(payload, dict) else None
-                self._send_json(self.service.round4_npc_speak(_recent if isinstance(_recent, list) else []))
+                recent = payload.get("recent")
+                self._send_json(self.service.round4_npc_speak(
+                    [item for item in recent if isinstance(item, dict)] if isinstance(recent, list) else [],
+                    _required_string(payload, "game_instance_id")))
+            elif self.path == "/campfire/reply":
+                self._send_json(self.service.campfire_reply(_required_string(payload, "message"),
+                    _required_string(payload, "game_instance_id")))
+            elif self.path == "/campfire/duty-ballot":
+                self._send_json(self.service.campfire_duty_ballot(payload.get("player_vote"),
+                    _required_string(payload, "game_instance_id"),
+                    _required_game_day(payload)))
             else:
                 self._send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
         except RoundNotCompletedError as exc:
@@ -3775,6 +5496,13 @@ def create_server(
          port if port is not None else int(os.environ.get("ROLE4_PORT", "8080"))),
         BoundRequestHandler,
     )
+
+
+def _required_game_day(payload: dict[str, Any]) -> int:
+    day = payload.get("day")
+    if type(day) is not int or not 1 <= day < TOTAL_DAYS:
+        raise ValueError("组队操作必须指定有效日期")
+    return day
 
 
 def _required_string(payload: dict[str, Any], name: str) -> str:

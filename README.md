@@ -1,163 +1,30 @@
-# 迷雾孤岛：本地多 Agent 生存游戏
+# 迷雾孤岛：生存博弈
 
-本项目是一个本地运行的多 Agent 文字生存游戏。世界规则、NPC 决策、记忆系统、LLM 调用和整合服务统一在 `game/` 目录下。
+九名幸存者被困在一座毒雾笼罩的岛上。第五天清晨，救援船会靠岸，船上只有两个位置。活到那天，你还得让别人愿意投你一票。
 
-## 当前 LLM 方案
+《迷雾孤岛》是一款在本机运行的单人策略生存游戏。你扮演一名幸存者，其余八人由 AI 驱动。他们有各自的性格和记忆。昨天的约定能促成今天的合作，你的背叛也可能换来一张值班票。
 
-项目固定使用：
+![迷雾孤岛主菜单](docs/screenshots/main-menu.png)
 
-```text
-GGUF 模型文件
-→ llama.cpp runtime
-→ 游戏内 LLMManager
-```
+## 岛上的一天
 
-不使用：
+1. **私聊与交易。** 在居住区点开角色卡，打听消息、以物易物，或试探对方是否愿意组队。每个人的库存是私密的。
+2. **偷听。** NPC 会私下找人商量组队。每天最多偷听两组，你可以挑最想了解的那几个人。
+3. **组队搜集。** 两到三人一队进入迷雾，独立作出合作或背叛的选择。背叛的经过留在队内，除非当事人主动说出来。
+4. **篝火与结算。** 夜晚关闭迷雾区。幸存者讨论流放和值班，守夜人消耗更多食物和淡水。只剩三人时，三人自动值班。
 
-- Ollama
-- localhost API
-- OpenAI-compatible API
-- `llama-cpp-python` 作为玩家依赖
+![像素岛屿地图、幸存者列表和回合面板](docs/screenshots/island.png)
 
-游戏逻辑只应该调用 `game.llm.LLMManager.chat()` / `generate()`，不要直接调用模型运行代码。
+## 和谁说话，信谁的话
 
-## 启动流程
+林霜是前军医，苏野擅长做买卖，周铁看重规矩。你可以直接输入自己的问题，也可以从角色的预设问题开始。白天的一次交易、一句承诺或一场争执，都可能影响后续的对话和投票。
 
-推荐双击根目录的 [启动游戏.bat](</C:/Users/Miaoz/Desktop/muti-agent/启动游戏.bat>)。
+![与林霜私聊的窗口，含物资报价和预设问题](docs/screenshots/private-chat.png)
 
-或在 PowerShell 执行：
+坚持到第五天清晨，就能参加登船投票。成功撤离、存活未撤离、流放死亡、生存失败和篝火无人守共五种结局，达成后会收录到主菜单的「结局图鉴」。想了解更多规则，可阅读 [游戏说明](GAME_INTRO.md)。
 
-```powershell
-.\scripts\start_local_game.ps1
-```
+## 开始游玩
 
-启动脚本会执行：
+在 Windows 上下载或克隆仓库，双击 [启动游戏.bat](启动游戏.bat)。启动脚本会检查 Python 3.10 或更新版本，并在首次运行时准备 llama.cpp 和默认 GGUF 模型。准备完成后会打开本地网页。退出时双击 [停止游戏.bat](停止游戏.bat)。
 
-```text
-1. 检查 llama.cpp runtime
-2. 检查 config/model.json 指定的 GGUF 模型文件
-3. 如果模型不存在，自动下载
-4. 下载完成后校验文件大小 / sha256（如果配置了 sha256）
-5. 启动常驻 llama-server，并加载 GGUF 模型
-6. 启动游戏后端和网页
-```
-
-第一次模型加载可能需要较久；加载完成后，后续对话会复用同一个 llama-server，不会每次重新加载模型。
-
-停止游戏：
-
-```powershell
-.\scripts\stop_local_game.ps1
-```
-
-或双击 [停止游戏.bat](</C:/Users/Miaoz/Desktop/muti-agent/停止游戏.bat>)。
-
-## 当前配置指定的模型
-
-模型配置文件：[config/model.json](</C:/Users/Miaoz/Desktop/muti-agent/config/model.json>)
-
-当前指定：
-
-```text
-repo_id: Qwen/Qwen2.5-1.5B-Instruct-GGUF
-filename: qwen2.5-1.5b-instruct-q4_k_m.gguf
-model_path: models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-```
-
-也就是说，默认会使用 Qwen2.5 1.5B Instruct 的 Q4_K_M GGUF 量化模型。
-
-## 目录结构
-
-```text
-game/llm/
-├── manager.py       LLMManager，游戏统一调用入口
-├── downloader.py    ModelLoader，检查 / 下载 / 校验 GGUF 模型
-├── runtime.py       llama.cpp 可执行文件封装
-└── llama_engine.py  桥接 ModelLoader 和 llama.cpp runtime
-
-models/              GGUF 模型目录，不提交
-runtime/llama.cpp/   llama.cpp 运行时目录，不提交
-config/model.json    模型来源配置
-```
-
-## `.env` 关键配置
-
-```text
-LLM_MODEL_CONFIG=config/model.json
-LLM_MODEL_PATH=models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-LLM_MODEL_SEARCH_DIRS=models;C:\Users\Miaoz\Downloads;C:\Users\Miaoz\Desktop
-LLM_RUNTIME_DIR=runtime/llama.cpp
-LLM_EXECUTABLE_PATH=
-LLM_RUNTIME_URL=
-LLM_SERVER_HOST=127.0.0.1
-LLM_SERVER_PORT=18080
-LLM_SERVER_LOAD_TIMEOUT_SECONDS=180
-LLM_TIMEOUT_SECONDS=30
-```
-
-如果你已经有本地 GGUF 模型，可以改：
-
-```text
-LLM_MODEL_PATH=D:\path\to\your-model.gguf
-```
-
-注意：现在强制要求模型文件是 `.gguf`。
-
-## 手动预检
-
-只检查状态：
-
-```powershell
-python -m game.llm.preflight
-```
-
-自动准备 llama.cpp runtime 和 GGUF 模型：
-
-```powershell
-python -m game.llm.preflight --prepare
-```
-
-## 打包说明
-
-源码开发阶段仍然通过 Python 启动本地后端。面向普通玩家发布时，运行：
-
-```powershell
-.\scripts\build_player_release.ps1
-```
-
-打包后的玩家版应包含：
-
-- 游戏后端
-- 前端网页
-- llama.cpp runtime
-- 自动下载或预置的 GGUF 模型
-
-玩家不需要手动安装 Python、Ollama 或其他 AI 环境。
-
-## GitHub + Render 部署
-
-Render 不能使用 `.bat` 或 `.ps1` 作为线上启动命令；线上是 Linux Web Service。项目已经提供：
-
-```text
-scripts/start_render.sh
-render.yaml
-```
-
-Render 启动流程：
-
-```text
-1. 使用 $PORT 绑定 0.0.0.0
-2. 在 /var/data 持久磁盘中准备 llama.cpp runtime
-3. 在 /var/data/models 中准备 GGUF 模型
-4. 启动常驻 llama-server
-5. 启动 Python 游戏服务，同时托管前端页面
-```
-
-推荐 Render 设置：
-
-- Service type：Web Service
-- Start Command：`bash scripts/start_render.sh`
-- Disk：挂载到 `/var/data`，至少 10GB
-- Plan：不要用内存太小的免费规格；1.5B GGUF + llama.cpp 至少建议 2GB 内存，更稳建议 4GB。
-
-部署后访问 Render 给出的公网 URL 即可进入游戏页面。
+已有 GGUF 模型时，可在「开发者模式 → 模型配置」选择或填写模型路径。也可以切换到 OpenAI 兼容 API，填写服务商的 Base URL、模型 ID 和 API Key。模型设置保存在根目录的 `.env`，存档和结局图鉴保存在本地 `runtime/`。

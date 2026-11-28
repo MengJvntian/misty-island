@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 
-from .manager import LLMConfig, LLMManager
+from .manager import LLMManager
 
 
 def _progress(label: str):
@@ -31,9 +32,13 @@ def _progress(label: str):
 
 def run_preflight(*, prepare: bool = False, start_server: bool = False, json_output: bool = False) -> int:
     try:
-        manager = LLMManager(LLMConfig.from_env())
+        manager = LLMManager()
+        if manager.provider == "api":
+            status = manager.model_status()
+            print(json.dumps({"ok": True, "status": status}) if json_output else "API model configured.")
+            return 0
         if prepare:
-            manager.prepare(progress=_progress("download"))
+            manager.prepare(progress=None if json_output else _progress("download"))
         if start_server:
             manager.start_server()
         status = manager.model_status()
@@ -93,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prepare", action="store_true", help="download/check bundled llama.cpp runtime and model")
     parser.add_argument("--start-server", action="store_true", help="start and warm persistent llama-server")
     args = parser.parse_args(argv)
+    if args.prepare and not args.json:
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
     return run_preflight(prepare=args.prepare, start_server=args.start_server, json_output=args.json)
 
 

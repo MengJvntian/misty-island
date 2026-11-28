@@ -7,7 +7,10 @@ loaded once at startup and reused for every in-game dialogue.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+from http.client import HTTPException
 import json
+import logging
 import os
 from pathlib import Path
 import platform
@@ -16,11 +19,22 @@ import tarfile
 import time
 from typing import Any
 from urllib import error, request
+from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RUNTIME_DIR = ROOT / "runtime" / "llama.cpp"
+RUNTIME_RELEASE = "b11865"
+# Digests from https://github.com/ggml-org/llama.cpp/attestations/59465966
+RUNTIME_PACKAGES = {
+    ("windows", "x64"): ("win-cpu-x64.zip", "06be7290f2e86aec5e86bdc8afda50c211163b30c89d3e01726bfb3fc32552a4"),
+    ("windows", "arm64"): ("win-cpu-arm64.zip", "acb0993e9c42a39e8a4a2750b4dc8e6023bd4f40e8aef1190534bee8e021a706"),
+    ("linux", "x64"): ("ubuntu-x64.tar.gz", "b59572aebe7df4de33b87d58a84a183d4ee0be4d5c8fe82df77b68ea65bc8bd6"),
+    ("linux", "arm64"): ("ubuntu-arm64.tar.gz", "ef9d9bc2071ab598204b1f372e64bc4377c1244f532a90eea01c178e0a33bf71"),
+}
+RUNTIME_MIRRORS = ("https://gh-proxy.com/", "https://gh-proxy.org/")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -81,21 +95,38 @@ class LlamaCppRuntime:
         existing = self.executable()
         if existing is not None:
             return existing
-        runtime_url = self.config.runtime_url or _resolve_latest_runtime_url()
-        self.config.runtime_dir.mkdir(parents=True, exist_ok=True)
-        archive_name = "llama.cpp-runtime.tar.gz" if runtime_url.endswith((".tar.gz", ".tgz")) else "llama.cpp-runtime.zip"
-        archive = self.config.runtime_dir / archive_name
-        _download_url(runtime_url, archive, progress=progress)
-        if archive.suffix == ".zip":
-            with ZipFile(archive) as zip_file:
-                zip_file.extractall(self.config.runtime_dir)
+        if self.config.runtime_url:
+            urls, sha256 = (self.config.runtime_url,), ""
         else:
-            with tarfile.open(archive) as tar:
-                tar.extractall(self.config.runtime_dir)
+            urls, sha256 = _runtime_download_sources()
+        self.config.runtime_dir.mkdir(parents=True, exist_ok=True)
+        is_tar = urlsplit(urls[-1]).path.endswith((".tar.gz", ".tgz"))
+        archive_name = "llama.cpp-runtime.tar.gz" if is_tar else "llama.cpp-runtime.zip"
+        archive = self.config.runtime_dir / archive_name
+        errors = []
         try:
+            for url in urls:
+                host = urlsplit(url).netloc
+                try:
+                    logger.info("llama.cpp runtime: trying %s", host)
+                    _download_url(url, archive, progress=progress, sha256=sha256)
+                    break
+                except (OSError, HTTPException, error.URLError, ValueError, RuntimeError) as exc:
+                    errors.append(f"{host}: {exc}")
+                    logger.warning("llama.cpp runtime download failed at %s: %s", host, exc)
+            else:
+                raise RuntimeError("llama.cpp runtime download failed: " + " | ".join(errors))
+            if is_tar:
+                with tarfile.open(archive) as tar:
+                    if hasattr(tarfile, "data_filter"):
+                        tar.extractall(self.config.runtime_dir, filter="data")
+                    else:
+                        tar.extractall(self.config.runtime_dir)
+            else:
+                with ZipFile(archive) as zip_file:
+                    zip_file.extractall(self.config.runtime_dir)
+        finally:
             archive.unlink(missing_ok=True)
-        except Exception:
-            pass
         executable = self.executable()
         if executable is None:
             raise RuntimeError("llama.cpp runtime downloaded but no llama-server/llama-cli executable was found")
@@ -112,22 +143,30 @@ class LlamaCppRuntime:
         max_tokens: int,
         temperature: float,
         json_mode: bool,
-        timeout_seconds: int,
+        timeout_seconds: float,
+        grammar: str | None = None,
     ) -> str:
+        deadline = time.monotonic() + timeout_seconds
         self.ensure_server(
             model_path=model_path,
             n_ctx=n_ctx,
             n_threads=n_threads,
             n_gpu_layers=n_gpu_layers,
+            deadline=deadline,
         )
         payload: dict[str, Any] = {
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        if json_mode:
+        if grammar:
+            payload["grammar"] = grammar
+        elif json_mode:
             payload["response_format"] = {"type": "json_object"}
-        data = self._post_json("/v1/chat/completions", payload, timeout_seconds)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("llama-server chat deadline expired")
+        data = self._post_json("/v1/chat/completions", payload, remaining)
         try:
             content = data["choices"][0]["message"]["content"]
         except Exception as exc:
@@ -141,6 +180,7 @@ class LlamaCppRuntime:
         n_ctx: int,
         n_threads: int | None,
         n_gpu_layers: int,
+        deadline: float | None = None,
     ) -> None:
         key = (
             str(model_path),
@@ -152,6 +192,8 @@ class LlamaCppRuntime:
             self.config.chat_template,
         )
         if self._server_process is not None and self._server_process.poll() is None and self._server_args_key == key:
+            if not self._is_server_ready():
+                self._wait_until_server_ready(deadline)
             return
         if self._is_server_ready():
             self._server_args_key = key
@@ -195,7 +237,7 @@ class LlamaCppRuntime:
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         self._server_args_key = key
-        self._wait_until_server_ready()
+        self._wait_until_server_ready(deadline)
 
     def stop_server(self) -> None:
         proc = self._server_process
@@ -209,22 +251,23 @@ class LlamaCppRuntime:
         except subprocess.TimeoutExpired:
             proc.kill()
 
-    def _wait_until_server_ready(self) -> None:
-        deadline = time.time() + self.config.server_load_timeout_seconds
+    def _wait_until_server_ready(self, deadline: float | None = None) -> None:
+        load_deadline = time.monotonic() + self.config.server_load_timeout_seconds
+        deadline = min(deadline, load_deadline) if deadline is not None else load_deadline
         last_error = ""
-        while time.time() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0:
             proc = self._server_process
             if proc is not None and proc.poll() is not None:
                 raise RuntimeError(f"llama-server exited early with code {proc.returncode}")
             try:
                 req = request.Request(self._url("/health"))
-                with request.urlopen(req, timeout=2) as response:
+                with request.urlopen(req, timeout=min(2, remaining)) as response:
                     if response.status < 500:
                         return
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                time.sleep(0.5)
-        raise TimeoutError(f"llama-server did not become ready within {self.config.server_load_timeout_seconds}s: {last_error}")
+                time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+        raise TimeoutError(f"llama-server readiness timed out: {last_error}")
 
     def _is_server_ready(self) -> bool:
         try:
@@ -234,7 +277,7 @@ class LlamaCppRuntime:
         except Exception:
             return False
 
-    def _post_json(self, path: str, payload: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
+    def _post_json(self, path: str, payload: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = request.Request(
             self._url(path),
@@ -301,48 +344,27 @@ def _clean_output(raw: str) -> str:
     return text.strip()
 
 
-def _resolve_latest_runtime_url() -> str:
+def _runtime_download_sources() -> tuple[tuple[str, ...], str]:
     system = platform.system().lower()
-    if system not in {"windows", "linux"}:
+    machine = platform.machine().lower()
+    arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    package = RUNTIME_PACKAGES.get((system, arch))
+    if package is None:
         raise RuntimeError(
-            "automatic llama.cpp runtime download supports Windows/Linux packages; "
+            f"no automatic llama.cpp runtime package for {system}/{machine}; "
             "set LLM_RUNTIME_URL or LLM_EXECUTABLE_PATH for this platform"
         )
-    api_url = "https://api.github.com/repos/ggerganov/llama.cpp/releases/latest"
-    with request.urlopen(api_url, timeout=30) as response:
-        release = json.loads(response.read().decode("utf-8"))
-    assets = release.get("assets", [])
-    preferred: list[tuple[int, str]] = []
-    for asset in assets:
-        name = str(asset.get("name", "")).lower()
-        url = str(asset.get("browser_download_url", ""))
-        if not url or not name.endswith((".zip", ".tar.gz", ".tgz")):
-            continue
-        score = 0
-        if system == "windows" and ("win" in name or "windows" in name):
-            score += 10
-        if system == "linux" and ("linux" in name or "ubuntu" in name):
-            score += 10
-        if "x64" in name or "amd64" in name:
-            score += 5
-        if "avx2" in name:
-            score += 2
-        if "cpu" in name:
-            score += 4
-        if "sycl" in name or "cuda" in name or "vulkan" in name or "kompute" in name:
-            score -= 8
-        if "bin" in name:
-            score += 1
-        if score > 0:
-            preferred.append((score, url))
-    if not preferred:
-        raise RuntimeError(f"could not find a {system} llama.cpp binary archive in the latest GitHub release")
-    preferred.sort(reverse=True)
-    return preferred[0][1]
+    suffix, sha256 = package
+    official = (
+        f"https://github.com/ggml-org/llama.cpp/releases/download/{RUNTIME_RELEASE}/"
+        f"llama-{RUNTIME_RELEASE}-bin-{suffix}"
+    )
+    return tuple(mirror + official for mirror in RUNTIME_MIRRORS) + (official,), sha256
 
 
-def _download_url(url: str, target: Path, progress=None) -> None:
-    with request.urlopen(url, timeout=60) as response, target.open("wb") as out:
+def _download_url(url: str, target: Path, progress=None, *, sha256: str = "") -> None:
+    digest = hashlib.sha256() if sha256 else None
+    with request.urlopen(url, timeout=20) as response, target.open("wb") as out:
         total_header = response.headers.get("Content-Length")
         total = int(total_header) if total_header and total_header.isdigit() else None
         done = 0
@@ -351,6 +373,12 @@ def _download_url(url: str, target: Path, progress=None) -> None:
             if not chunk:
                 break
             out.write(chunk)
+            if digest is not None:
+                digest.update(chunk)
             done += len(chunk)
             if progress:
                 progress(done, total)
+    if total is not None and done != total:
+        raise RuntimeError(f"incomplete runtime archive: {done}/{total} bytes")
+    if digest is not None and digest.hexdigest() != sha256:
+        raise RuntimeError("runtime archive SHA-256 mismatch")

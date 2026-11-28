@@ -40,15 +40,13 @@ ESCAPE_SLOTS = 2
 BASE_FOOD_PER_DAY = 1   # 基础食物消耗
 BASE_WATER_PER_DAY = 1  # 基础淡水消耗
 
-# 值班惩罚（次日消耗翻倍）
-SHIFT_FOOD_PENALTY = 2  # 值班者次日需要 2 食物
-SHIFT_WATER_PENALTY = 2 # 值班者次日需要 2 淡水
+# 值班惩罚（当晚结算消耗翻倍）
+SHIFT_FOOD_PENALTY = 2  # 值班者当晚需要 2 食物
+SHIFT_WATER_PENALTY = 2 # 值班者当晚需要 2 淡水
 
 # 初始资源（每人开局随机在范围内波动）
-INIT_FOOD_MIN = 3
-INIT_FOOD_MAX = 5
-INIT_WATER_MIN = 3
-INIT_WATER_MAX = 5
+NPC_INITIAL_STOCK = (1, 2)
+PLAYER_INITIAL_STOCK = (2, 3)
 
 # ============================================================
 # 三、迷雾搜集产出配置（v3 规则 — 组队搜集永不致死）
@@ -93,14 +91,14 @@ GATHER_3P_WATER = 2
 SHIFT_COUNT = 3
 
 # 最小存活人数（低于此值触发团灭结局）
-MIN_SURVIVORS = 3
+MIN_SURVIVORS = 2
 
 # ============================================================
 # 五、投票流放参数
 # ============================================================
 
-# 每日最多流放人数
-MAX_EXILE_PER_DAY = 3
+# 玩家一次最多提交的流放提案数
+MAX_EXILE_NOMINATIONS = 3
 
 # 流放需要超过半数同意
 EXILE_MAJORITY_RATIO = 0.5
@@ -224,4 +222,3 @@ class DayPhase:
     VOTE_PHASE = "vote_phase"                  # 投票流放
     NIGHT_SHIFT = "night_shift"                # 夜间值班
     NIGHT_SETTLE = "night_settle"              # 夜间结算
-    

@@ -26,7 +26,12 @@ EVENT_MEMORY_TAGS: dict[str, tuple[str, ...]] = {
 
 
 def _terms(text: str) -> set[str]:
-    return set(re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", text.lower()))
+    terms = set(re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", text.lower()))
+    return terms | {
+        term[index:index + 2]
+        for term in terms if re.fullmatch(r"[\u4e00-\u9fff]+", term)
+        for index in range(len(term) - 1)
+    }
 
 
 @dataclass(frozen=True)
@@ -85,6 +90,10 @@ class MemoryStore:
     def add_event(self, agent_id: str, event: dict[str, Any], tags: Iterable[str] = ()) -> MemoryRecord:
         event_type = str(event.get("type") or event.get("event_type") or "event")
         event_tags = EVENT_MEMORY_TAGS.get(event_type, (event_type,))
+        metadata = dict(event.get("metadata", event.get("payload", {})))
+        event_id = event.get("event_id") or event.get("eventId")
+        if event_id:
+            metadata.setdefault("event_id", event_id)
         return self.add(
             agent_id=agent_id,
             summary=str(event.get("description", event_type or "world event")),
@@ -93,7 +102,7 @@ class MemoryStore:
             timestamp=_event_timestamp(event.get("timestamp")),
             location_id=event.get("locationId") or event.get("location_id"),
             participants=event.get("participants", []),
-            metadata=dict(event.get("metadata", event.get("payload", {}))),
+            metadata=metadata,
         )
 
     def retrieve(self, agent_id: str, query: str, *, top_k: int = 5, now: int | None = None) -> list[MemoryRecord]:
@@ -101,14 +110,16 @@ class MemoryStore:
         if not records:
             return []
         query_terms = _terms(query)
+        exact_terms = set(re.findall(r"[a-z0-9_]+", query.lower()))
         reference_time = int(now if now is not None else max(record.timestamp for record in records))
 
         def score(record: MemoryRecord) -> tuple[float, int, int]:
             haystack = " ".join([record.summary, *record.tags, *record.participants, record.location_id or ""])
             overlap = len(query_terms & _terms(haystack))
+            participant_matches = len(exact_terms.intersection(record.participants))
             age = max(0, reference_time - record.timestamp)
             recency = 1 / (1 + age / 3600)
-            weighted = overlap * 4 + record.importance * 0.6 + recency
+            weighted = overlap * 4 + participant_matches * 8 + record.importance * 0.6 + recency
             return (weighted, record.importance, record.timestamp)
 
         return sorted(records, key=score, reverse=True)[:max(1, top_k)]

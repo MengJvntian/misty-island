@@ -1,7 +1,0 @@
-{
-  "npc_id": "npc_mayor",
-  "abilities": ["talk", "move", "inspect", "wait"],
-  "values": ["生存", "获得上船资格"],
-  "initial_state": {"task_state": "surviving", "energy": 0.85, "health": 1.0, "emotions": {"joy": 0.15, "sadness": 0.0, "anger": 0.05, "fear": 0.2}, "relationships": {"player": {"trust": 0.45, "suspicion": 0.1, "affinity": 0.45}}},
-  "goals": [{"goal_id": "survive_day", "description": "在资源竞争中活到下一天", "base_priority": 0.9}]
-}
